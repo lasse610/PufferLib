@@ -88,7 +88,10 @@ In Betaflight Configurator (CLI names in brackets):
 1. **Receiver**: Serial-based receiver, CRSF (the Mobula6 ELRS / Meteor65 Pro receivers are
    on a UART already set up). Channel map `AETR1234`. Deadband 0 [`deadband = 0`,
    `yaw_deadband = 0`].
-2. **Modes**: ARM on AUX1, range 1700-2100. Nothing else (no ANGLE/HORIZON): ACRO.
+2. **Modes**: ARM on AUX1, range 1700-2100. ANGLE on AUX2, range 1700-2100: this is the
+   tracking-loss failsafe (`safety.py` blind hold); otherwise the drone flies in ACRO. In
+   ELRS hybrid switch mode AUX2 is sent round-robin, so the switch reaches the FC a few
+   packets later than AUX1; that is fine for a failsafe.
 3. **Airmode** on (Configuration tab "Permanently enable Airmode", or AIR MODE on AUX1
    together with ARM). The sim's rate loop desaturates like airmode.
 4. **Rates**: type ACTUAL [`rates_type = ACTUAL`]. Roll, pitch, yaw: center sensitivity
@@ -209,14 +212,20 @@ the safety box: disarm.
 - [ ] Bench test A, B, C passed today.
 - [ ] Safety box fits the room with margin; tracking timeout 0.1 s.
 - [ ] Hover target well inside the box; start position within the training spawn distance.
-- [ ] Betaflight: ACRO, airmode, linear 570 deg/s rates, failsafe DROP, ARM on AUX1.
+- [ ] Betaflight: ACRO, airmode, linear 570 deg/s rates, failsafe DROP, ARM on AUX1,
+      ANGLE on AUX2 (verify with props off: AUX2 high + tilting the drone by hand spins up
+      the low-side motors).
+- [ ] Tracking lost in flight: ANGLE-mode hold at the learned hover throttle for 1 s, then
+      0.9x for 0.5 s and hover throttle again (a steady descent of roughly 0.9 m/s, not an
+      accelerating fall), policy resumes 0.15 s after tracking is back, disarm after
+      `blind_timeout_s` (4 s). Lost below `blind_min_z` (0.15 m): disarm at once.
 - [ ] Prop guards/ducts on, people out of the volume, soft floor, eye protection.
 - [ ] Hand on SPACE. Sequence after `a`: 0.5 s arm hold at zero throttle, then a scripted
-      take-off (zero body rates, thrust ramp, `[flight]` in `ground.toml`) until the tracked
-      height passes `handover_z` (0.25 m), then the bedroom policy flies to `[target]`. No
-      handover within 3 s -> disarm. `l` = scripted landing (slightly under hover thrust,
-      disarm below 8 cm). Both scripted phases are open loop on position: keep them short and
-      expect some drift. `takeoff_thrust` and `land_thrust` depend on the thrust calibration.
+      take-off (zero body rates, climb at 0.3 m/s from tracked vertical speed, `[flight]` in
+      `ground.toml`) until the tracked height passes `handover_z` (0.25 m), then the bedroom
+      policy flies to `[target]`. No handover within 3 s -> disarm. `l` = landing: the policy
+      flies to 0.5 m above the spot, then a scripted descent at 0.3 m/s, disarm below 4 cm.
+      The scripted phases do not control horizontal position: expect a little drift.
 - [ ] After the flight: look at `logs/run-*.csv` (state, actions, channels per tick).
 
 ## Hardware-free testing

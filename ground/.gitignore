@@ -4,3 +4,4 @@ logs/
 calib/*.json
 !calib/example*.json
 .pytest_cache/
+sitl/build/

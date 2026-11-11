@@ -59,15 +59,53 @@ def test_arm_refused_without_tracking(station):
     assert any("arm refused" in m for m in station.logs)
 
 
-def test_tracking_loss_disarms(station):
+def angle_mode(ch):
+    return ch[5] > 1500
+
+
+def test_tracking_loss_in_flight_blind_hold_then_resume(station):
+    _, t = run_ticks(station, 10.0, 20)
+    _, t = run_ticks(station, t, 70, {0: "a"})   # synthetic drone at 0.8 m: policy flying
+    assert station.safety.state == "armed" and station.flight.phase == "policy"
+    station.source.visible = False
+    ch, t = run_ticks(station, t, 9)             # < 100 ms: filter coasts, policy still flies
+    assert armed(ch) and not angle_mode(ch)
+    ch, t = run_ticks(station, t, 5)             # stale: ANGLE-mode hold, still armed
+    assert armed(ch) and angle_mode(ch) and station.safety.blind
+    assert abs((ch[2] - 1000) / 1000 - station.hover_est) < 1e-3
+    station.source.visible = True
+    ch, t = run_ticks(station, t, 5)             # tracking back, but hold 0.15 s for the filter
+    assert armed(ch) and angle_mode(ch) and not station.safety.blind
+    ch, t = run_ticks(station, t, 15)
+    assert armed(ch) and not angle_mode(ch)
+    assert any("resumes" in m for m in station.logs)
+
+
+def test_tracking_loss_in_flight_disarms_after_blind_timeout(station):
     _, t = run_ticks(station, 10.0, 20)
     _, t = run_ticks(station, t, 70, {0: "a"})
-    assert station.safety.state == "armed"
     station.source.visible = False
-    ch, t = run_ticks(station, t, 9)  # < 100 ms: still armed (filter coasts)
-    assert armed(ch)
-    ch, t = run_ticks(station, t, 5)
+    ch, t = run_ticks(station, t, 120)           # 1.2 s blind: 0.9x hover throttle (sink)
+    assert armed(ch) and angle_mode(ch)
+    assert abs((ch[2] - 1000) / 1000 - 0.9 * station.hover_est) < 1e-3
+    ch, t = run_ticks(station, t, 100)           # 2.2 s: back to hover throttle (steady descent)
+    assert armed(ch) and angle_mode(ch) and abs((ch[2] - 1000) / 1000 - station.hover_est) < 1e-3
+    ch, t = run_ticks(station, t, 200)           # past blind_timeout_s = 4 s
     assert not armed(ch) and ch[2] == 1000 and station.safety.state == "disarmed"
+
+
+def test_tracking_loss_during_takeoff_disarms():
+    cfg = load_config(GROUND / "ground.toml")
+    cams = synth.room_cameras(3, seed=0)
+    source = SyntheticSource(cams, cfg["leds"]["layout"], pos=[1.5, 1.75, 0.04])  # on the floor
+    gs = GroundStation(cfg, cams, source, CrsfLink(None, dry_run=True), Policy.load(CHECKPOINT),
+                       log=lambda m: None)
+    _, t = run_ticks(gs, 10.0, 20)
+    _, t = run_ticks(gs, t, 70, {0: "a"})
+    assert gs.flight.phase == "takeoff"
+    source.visible = False
+    ch, t = run_ticks(gs, t, 15)
+    assert not armed(ch) and gs.safety.state == "disarmed"
 
 
 def test_leaving_safety_box_disarms(station):
@@ -123,11 +161,43 @@ def test_takeoff_timeout_disarms_on_the_floor():
     assert any("takeoff timeout" in m for m in logs)
 
 
-def test_landing_key_disarms_after_timeout(station):
+def test_landing_approach_then_descend(station):
+    # Synthetic drone stays at 0.8 m: the policy approach (target 0.5 m) never converges,
+    # so after approach_timeout_s the scripted descent starts, then times out -> disarm.
     ch, t = run_ticks(station, 10.0, 20)
     ch, t = run_ticks(station, t, 1, {0: "a"})
     ch, t = run_ticks(station, t, 60)
     ch, t = run_ticks(station, t, 1, {0: "l"})
-    assert station.flight.phase == "landing" and armed(ch)
-    ch, t = run_ticks(station, t, 420)               # stays at 0.8 m -> landing timeout
+    assert station.flight.phase == "approach" and armed(ch)
+    assert abs(station.flight.target_override[2] - 0.5) < 1e-9
+    ch, t = run_ticks(station, t, 510)               # approach timeout 5 s
+    assert station.flight.phase == "descend" and armed(ch)
+    ch, t = run_ticks(station, t, 510)               # descend timeout 5 s
     assert station.safety.state == "disarmed" and not armed(ch)
+    assert any("descend timeout" in m for m in station.logs)
+
+
+def test_land_during_takeoff_descends_without_policy():
+    cfg = load_config(GROUND / "ground.toml")
+    cams = synth.room_cameras(3, seed=0)
+    source = SyntheticSource(cams, cfg["leds"]["layout"], pos=[1.5, 1.75, 0.04])
+    gs = GroundStation(cfg, cams, source, CrsfLink(None, dry_run=True), Policy.load(CHECKPOINT),
+                       log=lambda m: None)
+    _, t = run_ticks(gs, 10.0, 20)
+    _, t = run_ticks(gs, t, 70, {0: "a"})
+    assert gs.flight.phase == "takeoff"
+    source.pos = np.array([1.5, 1.75, 0.15])     # climbing, still below handover_z
+    _, t = run_ticks(gs, t, 10)
+    assert gs.flight.phase == "takeoff"
+    _, t = run_ticks(gs, t, 1, {0: "l"})
+    assert gs.flight.phase == "descend" and gs.flight.target_override is None
+
+
+def test_tracking_loss_near_floor_disarms(station):
+    _, t = run_ticks(station, 10.0, 20)
+    _, t = run_ticks(station, t, 70, {0: "a"})
+    station.source.pos = np.array([1.5, 1.75, 0.10])   # in flight but below blind_min_z
+    _, t = run_ticks(station, t, 20)
+    station.source.visible = False
+    ch, t = run_ticks(station, t, 15)
+    assert not armed(ch) and station.safety.state == "disarmed"

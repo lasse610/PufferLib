@@ -53,6 +53,7 @@ class MappingConfig:
     ch_arm: int = 4                # AUX1
     arm_on_us: float = 2000.0
     arm_off_us: float = 1000.0
+    ch_angle: int = 5              # AUX2: Betaflight ANGLE mode (self-levelling failsafe)
 
     @classmethod
     def from_dict(cls, d):
@@ -83,8 +84,9 @@ def action_to_sticks(action, cfg):
     return stick(cfg.roll), stick(cfg.pitch), stick(cfg.yaw), u
 
 
-def channels_us(sticks, armed, cfg, n=16):
-    """Sticks -> 16 channel values in us. sticks=None sends centered sticks, zero throttle."""
+def channels_us(sticks, armed, cfg, n=16, angle=False):
+    """Sticks -> 16 channel values in us. sticks=None sends centered sticks, zero throttle.
+    angle=True switches Betaflight to ANGLE mode (centred sticks = level)."""
     roll, pitch, yaw, thr = sticks if sticks is not None else (0.0, 0.0, 0.0, 0.0)
     ch = [1500.0] * n
     ch[cfg.ch_roll] = 1500.0 + 500.0 * roll
@@ -92,6 +94,7 @@ def channels_us(sticks, armed, cfg, n=16):
     ch[cfg.ch_yaw] = 1500.0 + 500.0 * yaw
     ch[cfg.ch_throttle] = 1000.0 + 1000.0 * thr
     ch[cfg.ch_arm] = cfg.arm_on_us if armed else cfg.arm_off_us
+    ch[cfg.ch_angle] = 2000.0 if angle else 1000.0
     return ch
 
 

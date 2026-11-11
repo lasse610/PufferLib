@@ -6,6 +6,10 @@ keeps only the newest result, so the control loop never waits on a camera.
 Timestamps: with the V4L2 backend, CAP_PROP_POS_MSEC is the kernel buffer timestamp
 (CLOCK_MONOTONIC on Linux, the same clock as time.monotonic()), taken when the frame
 finished arriving. If it is missing or not on that clock, the grab time is used instead.
+Either way the stamp is later than the exposure by about one frame period (readout and
+transfer) plus driver time; `stamp_offset_s` is subtracted so the tracker's timestamps
+estimate the exposure time and its extrapolation covers the real camera latency. Default:
+one frame period + 2 ms. Measure it with an LED blink test (README) and set it in the config.
 """
 
 import sys
@@ -35,8 +39,11 @@ def open_camera(device, width=320, height=240, fps=187, exposure=None, gain=None
 
 
 class CameraStream(threading.Thread):
-    def __init__(self, device, detect_cfg=DetectConfig(), keep_image=False, **open_kwargs):
+    def __init__(self, device, detect_cfg=DetectConfig(), keep_image=False, stamp_offset_s=None,
+                 **open_kwargs):
         super().__init__(daemon=True)
+        fps = open_kwargs.get("fps", 187)
+        self.stamp_offset_s = 1.0 / fps + 0.002 if stamp_offset_s is None else stamp_offset_s
         self.device, self.detect_cfg, self.keep_image = device, detect_cfg, keep_image
         self.cap = open_camera(device, **open_kwargs)
         self.lock = threading.Lock()
@@ -60,7 +67,7 @@ class CameraStream(threading.Thread):
             if not self.cap.grab():
                 time.sleep(0.001)
                 continue
-            t = self._timestamp(time.monotonic())
+            t = self._timestamp(time.monotonic()) - self.stamp_offset_s
             ok, frame = self.cap.retrieve()
             if not ok:
                 continue

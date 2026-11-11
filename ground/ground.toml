@@ -4,9 +4,10 @@
 [policy]
 # For flight this must be a CTBR (action_mode=1), whoop-profile (drone_profile=1) checkpoint
 # from a default (bf16) build. Float32 (--float) checkpoints are not supported.
-# Bedroom policy R6 (ocean/drone/HOME_FLIGHT.md): room task, whoop profile, CTBR, trained
-# with 10-50 ms delay, noise and dr 0.1; 0% crashes, 50% of time within 10 cm in sim.
-checkpoint = "../checkpoints/drone/1794434823542/0000000249561088.bin"
+# Bedroom policy M1 (ocean/drone/HOME_FLIGHT.md): room task, whoop profile, CTBR, 2 g thrust
+# cap, moderate domain randomization (scripts/drone_ctbr_matrix.sh M1). Best of R6/M1/H1/H3
+# in SITL. If you change the policy, set [mapping] sim_twr to its ctbr_max_thrust.
+checkpoint = "../checkpoints/drone/1794436874624/0000000249561088.bin"
 obs_size = 23
 num_actions = 4
 hidden = 64
@@ -23,17 +24,27 @@ max_omega = 35.0    # whoop profile
 position = [1.5, 1.75, 1.0]
 
 [flight]
-handover_z = 0.25       # m, scripted take-off hands over above this (sim spawn 0.15-0.5)
-takeoff_thrust = 0.10   # CTBR a[0] at the end of the ramp (0 = hover)
-takeoff_ramp_s = 0.8
+# See flight.py: scripted phases hold a vertical speed from tracking, zero body rates.
+handover_z = 0.25       # m, take-off hands over to the policy above this (sim spawn 0.15-0.5)
+climb_speed = 0.3       # m/s
+spool_s = 0.6           # thrust cap ramp (motor spool-up)
+max_ratio = 2.0         # thrust / m g limits in the scripted phases
+min_ratio = 0.6
+speed_gain = 1.0        # thrust ratio per m/s of vertical speed error
+speed_ki = 1.5          # thrust ratio per m of integrated speed error
 takeoff_timeout_s = 3.0
-land_thrust = -0.12     # CTBR a[0] while descending (key l)
-land_cut_z = 0.08       # m, disarm below this
-land_timeout_s = 4.0
+land_z = 0.5            # key l: the policy first flies to land_z above the spot ...
+approach_tol_m = 0.10
+approach_speed = 0.2
+approach_timeout_s = 5.0
+descend_speed = 0.3     # ... then a scripted descent at this speed
+land_cut_z = 0.03       # m above the floor height recorded at take-off: disarm
+descend_timeout_s = 5.0
 
 [mapping]
 sim_max_rate = 10.0     # drone.ini max_rate (rad/s at action +-1)
-sim_twr = 3.80          # whoop profile: 4 * k_thrust * max_rpm^2 / (m g)
+sim_twr = 2.0           # policy's thrust at action +1 in g: its ctbr_max_thrust (M1: 2.0);
+                        # 3.80 for uncapped whoop policies (4 k_thrust max_rpm^2 / m g)
 bf_rate_dps = 570.0     # Betaflight: ACTUAL rates, center = max = 570, expo 0
 hover_throttle = 0.30   # MEASURE: throttle stick fraction (0..1) that hovers
 gamma = 2.0             # MEASURE: thrust ~ throttle^gamma (thrust stand)
@@ -44,6 +55,7 @@ ch_pitch = 1
 ch_throttle = 2
 ch_yaw = 3
 ch_arm = 4              # AUX1
+ch_angle = 5            # AUX2 = Betaflight ANGLE mode (blind-hold failsafe)
 arm_on_us = 2000.0
 arm_off_us = 1000.0
 # Sim body rate (FLU) -> Betaflight stick. See mapping.py and the README bench test.
@@ -56,6 +68,8 @@ box_min = [0.3, 0.3, -0.1]
 box_max = [2.7, 3.2, 2.0]
 tracking_timeout_s = 0.1
 arm_hold_s = 0.5
+blind_timeout_s = 4.0   # tracking lost in flight: ANGLE-mode hold / slow descent, then disarm
+blind_min_z = 0.15      # tracking lost below this height: disarm instead
 
 [crsf]
 port = "/dev/ttyUSB0"
@@ -69,6 +83,9 @@ width = 320
 height = 240
 fps = 187
 exposure = 20           # V4L2 exposure units; short, so only the LEDs are bright
+# Exposure -> timestamp delay subtracted from frame stamps (default 1/fps + 2 ms). MEASURE
+# with the LED blink test in the README; SITL shows this offset matters for fast motion.
+# stamp_offset_s = 0.0073
 gain = 0
 
 [detect]
@@ -86,6 +103,8 @@ max_points = 6
 prior_weight = 0.02
 gate_deg = 15.0
 gate_m = 0.05
+gate_accel = 40.0       # m/s^2, widens the gate with time since the last measurement
+gate_ang_accel = 400.0  # rad/s^2
 
 [filter]
 alpha_pos = 0.3
@@ -97,9 +116,13 @@ max_gap_s = 0.1
 [leds]
 # Body frame FLU (x nose, y left, z up), metres, origin = flight controller centre.
 # Measure on the real drone. Keep pair-distance differences >= 8 mm (run.py warns).
+# 1.6x the spread of a bare 65 mm whoop (max span ~14 cm): LEDs on a light carbon-rod cross
+# or extended mounts. In SITL (32 random setups, 3 cameras) this cut crashes from 10 to 3
+# and blind holds from 5 to 1; the bare-frame pattern is only a few pixels wide at 3 m and
+# cross-camera matching produces ghost points. A 4th camera brought crashes to 1.
 layout = [
-    [0.003, 0.032, 0.007],
-    [-0.032, -0.034, 0.005],
-    [0.029, -0.016, 0.005],
-    [0.031, 0.025, 0.017],
+    [0.0048, 0.0512, 0.0112],
+    [-0.0512, -0.0544, 0.0080],
+    [0.0464, -0.0256, 0.0080],
+    [0.0496, 0.0400, 0.0272],
 ]

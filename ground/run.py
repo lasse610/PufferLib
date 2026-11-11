@@ -67,7 +67,8 @@ class CameraSource:
         c = cfg["cameras"]
         det = DetectConfig(**cfg.get("detect", {}))
         self.streams = [CameraStream(dev, det, width=c["width"], height=c["height"], fps=c["fps"],
-                                     exposure=c.get("exposure"), gain=c.get("gain"))
+                                     exposure=c.get("exposure"), gain=c.get("gain"),
+                                     stamp_offset_s=c.get("stamp_offset_s"))
                         for dev in c["devices"]]
         for s in self.streams:
             s.start()
@@ -125,13 +126,17 @@ class GroundStation:
         self.tracker = Tracker(cams, layout, TrackerConfig(**cfg.get("tracker", {})),
                                FilterConfig(**cfg.get("filter", {})))
         self.target = np.array(cfg["target"]["position"], float)
-        self.flight = Flight(FlightConfig(**cfg.get("flight", {})))
+        self.flight = Flight(FlightConfig(**cfg.get("flight", {})), self.mapping.sim_twr)
         # The bedroom policy only saw targets 0.5 m from walls, floor and ceiling.
         lo, hi = np.array(self.safety.cfg.box_min), np.array(self.safety.cfg.box_max)
         if not (0.5 <= self.target[2] <= 2.0 and np.all(self.target[:2] >= lo[:2] + 0.2)
                 and np.all(self.target[:2] <= hi[:2] - 0.2)):
             log(f"WARNING: target {self.target.tolist()} is outside what the policy trained on "
                 "(z 0.5-2.0 m, 0.5 m from walls)")
+        self.hover_est = self.mapping.hover_throttle  # learned in flight, used by the blind hold
+        self.was_blind = False
+        self.blind_u = self.hover_est
+        self.track_since = None   # start of the current run of fresh tracking (resume gate)
         self.bench_action = BENCH_ACTIONS["0"]
         self.last_action = np.zeros(4)
         self.ticks = 0
@@ -155,7 +160,9 @@ class GroundStation:
             st = self.tracker.state(now)
             self.safety.request_arm(now, None if st is None else st[4], None if st is None else st[0])
         elif key == "l":
-            self.flight.land(now)
+            st = self.tracker.state(now)
+            if st is not None:
+                self.flight.land(now, st[0])
         elif key == "d":
             self.safety.request_disarm()
 
@@ -167,8 +174,14 @@ class GroundStation:
         st = self.tracker.state(now)
         age = None if st is None else st[4]
         pos = None if st is None else st[0]
-        if self.safety.update(now, age, pos):
-            self.flight.start(now)  # arm hold done: scripted take-off first
+        fresh = age is not None and age <= self.safety.cfg.tracking_timeout_s
+        if not fresh:
+            self.track_since = None
+        elif self.track_since is None:
+            self.track_since = now
+        in_flight = self.flight.phase in ("policy", "approach", "descend")
+        if self.safety.update(now, age, pos, in_flight=in_flight):
+            self.flight.start(now, pos[2])  # arm hold done: scripted take-off first
         if not self.safety.policy_active:
             self.flight.stop()
         action = np.zeros(4)
@@ -181,9 +194,27 @@ class GroundStation:
                 R = quat_to_matrix(st[2])
                 self.log(f"pos {np.round(st[0], 3)} nose {np.round(R[:, 0], 2)} up {np.round(R[:, 2], 2)} "
                          f"omega_body {np.round(st[3], 1)} age {1000 * st[4]:.0f} ms")
+        elif self.safety.policy_active and (self.safety.blind or (
+                self.was_blind and (self.track_since is None or now - self.track_since < 0.15))):
+            # Tracking lost in flight: Betaflight self-levels in ANGLE mode. Hold the last
+            # hover throttle for 1 s; then 0.9x for 0.5 s (~0.19 g down -> ~0.9 m/s), then
+            # hover throttle again, so the drone descends at a roughly constant speed
+            # instead of accelerating, until tracking is back or the blind timeout disarms.
+            # After tracking returns, keep holding 0.15 s so the restarted filter has a
+            # velocity estimate before the policy sees it.
+            if self.safety.blind:
+                blind_s = now - self.safety.blind_since
+                self.blind_u = self.hover_est * (0.9 if 1.0 <= blind_s < 1.5 else 1.0)
+            ch = channels_us((0.0, 0.0, 0.0, self.blind_u), True, m, angle=True)
+            self.was_blind = True
         elif self.safety.policy_active:
             p, v, q, w, _ = st
-            scripted, event = self.flight.step(now, p[2])
+            if self.was_blind:
+                self.was_blind = False
+                if self.flight.phase in ("policy", "approach"):
+                    self.policy.reset()  # resume from an unknown state: fresh episode
+                    self.log("FLIGHT policy resumes after blind hold")
+            scripted, event = self.flight.step(now, p, v)
             if event == "handover":
                 self.policy.reset()  # episode start, like a sim reset at handover height
                 self.log(f"FLIGHT handover to policy at z={p[2]:.2f} m")
@@ -192,10 +223,15 @@ class GroundStation:
             if scripted is not None:
                 action = scripted
             else:
-                obs = build_observation(p, v, q, w, self.target, max_vel=self.cfg["sim"]["max_vel"],
+                target = self.flight.target_override
+                target = self.target if target is None else target
+                obs = build_observation(p, v, q, w, target, max_vel=self.cfg["sim"]["max_vel"],
                                         max_omega=self.cfg["sim"]["max_omega"])
                 action, _ = self.policy.step(obs)
-            ch = channels_us(action_to_sticks(action, m), self.safety.arm_switch, m)
+            sticks = action_to_sticks(action, m)
+            if scripted is None:  # policy flying: track the throttle that holds altitude
+                self.hover_est += 0.005 * (sticks[3] - self.hover_est)  # ~2 s time constant
+            ch = channels_us(sticks, self.safety.arm_switch, m)
         elif self.safety.arm_switch:
             ch = channels_us(None, True, m)  # arming: switch high, zero throttle
         else:

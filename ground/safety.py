@@ -7,8 +7,13 @@ States:
     armed     policy in control.
     killed    latched until restart: kill key or an exception. Sends disarm forever.
 
-Auto-disarm (back to disarmed, operator must re-arm explicitly): tracking older than
-tracking_timeout_s, or position outside the safety box.
+Auto-disarm (back to disarmed, operator must re-arm explicitly): position outside the safety
+box, or tracking older than tracking_timeout_s while on the ground or taking off.
+
+Tracking loss in flight does not cut the motors (a whoop dropping from 1 m hits the floor at
+~4.5 m/s). Instead `blind` is set and the ground station holds the drone in Betaflight ANGLE
+mode at the last hover throttle; tracking back -> `blind` clears; blind longer than
+blind_timeout_s -> disarm.
 """
 
 from dataclasses import dataclass
@@ -22,6 +27,8 @@ class SafetyConfig:
     box_max: tuple = (2.7, 3.2, 2.0)
     tracking_timeout_s: float = 0.1
     arm_hold_s: float = 0.5
+    blind_timeout_s: float = 4.0
+    blind_min_z: float = 0.15        # tracking lost below this: disarm (near the floor)
 
 
 class Safety:
@@ -30,6 +37,8 @@ class Safety:
         self.state = "disarmed"
         self.reason = "start"
         self.arm_time = None
+        self.blind = False
+        self.blind_since = None
 
     @property
     def arm_switch(self):
@@ -75,11 +84,27 @@ class Safety:
             return f"outside safety box at {np.round(pos, 2).tolist()}"
         return None
 
-    def update(self, now, track_age, pos):
-        """Call every tick. Returns True on the tick the policy takes over (reset its state)."""
+    def update(self, now, track_age, pos, in_flight=False):
+        """Call every tick. Returns True on the tick arming completes (start the take-off).
+        in_flight: the drone is airborne under the policy, so tracking loss means a blind
+        hold rather than an immediate disarm."""
         if self.state not in ("arming", "armed"):
+            self.blind = False
             return False
         problem = self._problem(track_age, pos)
+        stale = problem is not None and problem.startswith("tracking")
+        low = pos is not None and pos[2] < self.cfg.blind_min_z
+        if stale and self.state == "armed" and in_flight and not low:
+            if not self.blind:
+                self.blind, self.blind_since = True, now
+                self.log(f"SAFETY {problem}: blind hold (ANGLE mode, hover throttle)")
+            elif now - self.blind_since > self.cfg.blind_timeout_s:
+                self.blind = False
+                self._set("disarmed", "blind timeout")
+            return False
+        if self.blind and not stale:
+            self.blind = False
+            self.log(f"SAFETY tracking back after {1000 * (now - self.blind_since):.0f} ms")
         if problem:
             self._set("disarmed", problem)
             return False
