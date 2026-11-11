@@ -34,9 +34,10 @@ typedef enum {
     TASK_SPHERE = 2,
     TASK_CUBE = 3,
     TASK_FLAG = 4,
+    TASK_ROOM = 5,
 } TaskType;
 
-#define NUM_TASKS 5
+#define NUM_TASKS 6
 
 typedef enum {
     ACTION_MOTOR = 0, // 4 direct motor commands (upstream default)
@@ -138,6 +139,12 @@ struct Env {
     float ring_reward;
     float race_alpha_dist;
     int race_horizon;
+    float room_x, room_y, room_z;
+    float room_wall_margin;
+    float room_step_max;
+    int room_hold_steps;
+    float room_crash_penalty;
+    int room_horizon;
 };
 
 // Task sampling fractions (set in puf_init for puf_log episode_frac keys)
@@ -395,7 +402,20 @@ void puf_close(DroneEnv* env) {
 }
 
 static void drone_fill_task_config(DroneEnv* env) {
-    if (env->task == TASK_RACE) {
+    if (env->task == TASK_ROOM) {
+        RoomConfig* cfg = (RoomConfig*)calloc(1, sizeof(RoomConfig));
+        cfg->room_x = env->room_x;
+        cfg->room_y = env->room_y;
+        cfg->room_z = env->room_z;
+        cfg->wall_margin = env->room_wall_margin;
+        cfg->step_max = env->room_step_max;
+        cfg->hold_steps = env->room_hold_steps;
+        cfg->crash_penalty = env->room_crash_penalty;
+        cfg->alpha_hover = env->alpha_hover;
+        cfg->alpha_dist = env->hover_alpha_dist;
+        cfg->horizon = env->room_horizon;
+        env->task_config = cfg;
+    } else if (env->task == TASK_RACE) {
         RaceConfig* cfg = (RaceConfig*)calloc(1, sizeof(RaceConfig));
         cfg->max_rings = env->max_rings;
         cfg->ring_reward = env->ring_reward;
@@ -487,6 +507,7 @@ void puf_init(Env* env, Dict* kwargs) {
     task_fracs[TASK_SPHERE] = dict_get(kwargs, "sphere_frac");
     task_fracs[TASK_CUBE] = dict_get(kwargs, "cube_frac");
     task_fracs[TASK_FLAG] = dict_get(kwargs, "flag_frac");
+    task_fracs[TASK_ROOM] = drone_kw(kwargs, "room_frac", 0.0f);
 
     float total = 0.0f;
     for (int t = 0; t < NUM_TASKS; t++) total += task_fracs[t];
@@ -513,6 +534,14 @@ void puf_init(Env* env, Dict* kwargs) {
     env->ring_reward = dict_get(kwargs, "ring_reward");
     env->race_alpha_dist = dict_get(kwargs, "race_alpha_dist");
     env->race_horizon = (int)dict_get(kwargs, "race_horizon");
+    env->room_x = drone_kw(kwargs, "room_x", 3.0f);
+    env->room_y = drone_kw(kwargs, "room_y", 3.5f);
+    env->room_z = drone_kw(kwargs, "room_z", 2.5f);
+    env->room_wall_margin = drone_kw(kwargs, "room_wall_margin", 0.5f);
+    env->room_step_max = drone_kw(kwargs, "room_step_max", 1.0f);
+    env->room_hold_steps = (int)drone_kw(kwargs, "room_hold_steps", 200.0f);
+    env->room_crash_penalty = drone_kw(kwargs, "room_crash_penalty", 10.0f);
+    env->room_horizon = (int)drone_kw(kwargs, "room_horizon", 2000.0f);
 
     drone_fill_task_config(env);
 
@@ -593,6 +622,17 @@ void puf_log(Log* log, Dict* out) {
         dict_set(out, "flag/ema_omega", task_avg(f->keys[2], f->n));
         dict_set(out, "flag/oob", task_avg(f->keys[3], f->n));
         dict_set(out, "flag/episode_frac", f->n);
+    }
+
+    if (log->task[TASK_ROOM].n > 0.0f || (first && task_fracs[TASK_ROOM] > 0.0f)) {
+        TaskLog* r = &log->task[TASK_ROOM];
+        dict_set(out, "room/perf", task_avg(r->perf, r->n));
+        dict_set(out, "room/score", task_avg(r->score, r->n));
+        dict_set(out, "room/ema_dist", task_avg(r->keys[0], r->n));
+        dict_set(out, "room/crash", task_avg(r->keys[1], r->n));
+        dict_set(out, "room/near_frac", task_avg(r->keys[2], r->n));
+        dict_set(out, "room/waypoints", task_avg(r->keys[3], r->n));
+        dict_set(out, "room/episode_frac", r->n);
     }
 
     first = 0;

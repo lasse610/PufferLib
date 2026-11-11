@@ -36,6 +36,30 @@ Realism = obs delay 10-30 ms, action delay 10-20 ms, noise (5 mm, 0.05 m/s, 0.02
 
 Reproduce: `aalto push <host>` then `aalto job start <host> m 'bash scripts/drone_ctbr_matrix.sh E0 E1 E2 E3 E4 E4long'`.
 
+## Bedroom task (`room_frac=1`, task_room.h)
+
+3 x 3.5 x 2.5 m room, floor/walls/ceiling = crash (5 cm drone radius). Episodes start at
+handover height 15-50 cm with up to 10 deg tilt and some drift (take-off itself is a
+scripted throttle ramp on the ground station). Hold a waypoint 2 s, then a new one up to
+1 m away, 0.5 m from walls; 20 s episodes. perf = time within 10 cm, 0 if crashed.
+
+| Run | Realism | Steps | Crash | Within 10 cm | Note |
+|---|---|---|---|---|---|
+| R0 | no | 400M | 0% | 47% | |
+| R1 | yes | 400M | 0% at 150-250M | 9% at 262M | then PPO blew up at ~275M (kl 587) |
+| **R6** | **yes** | **250M** | **0%** | **50%** | **current policy** |
+| R7 | yes, lr/2 | 400M | 100% | 0% | blew up at ~240M |
+| R8 | yes, wider delay, lr/2 | 400M | 0.4% | 33% | blew up at ~190M, recovered |
+
+R6 checkpoint: `checkpoints/drone/1794434823542/0000000249561088.bin` (bf16). Stress (CPU
+eval, never crashes): worst training delay 30+20 ms 52%; 40+30 ms 39%; 50+30 ms 24%;
+dr 0.2 49%; 3x noise 47%. Delay is the stressor that matters; noise and dr barely do.
+
+Training recipe: `scripts/drone_ctbr_matrix.sh R6` (250M steps, cosine LR schedule ends
+before the blow-up seen in longer runs). The instability itself is not fixed: action
+log-std keeps shrinking and KL grows until one update breaks the policy. Halving the LR
+did not help. Keep schedules short and checkpoints frequent until it is.
+
 ## Open questions
 
 - Hover precision with CTBR on the whoop needs ~4x the steps of motor mode. Fine at

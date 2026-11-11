@@ -564,6 +564,10 @@ void puf_render(DroneEnv* env) {
     BeginMode3D(client->camera);
 
     DrawCubeWires((Vector3){0, 0, 0}, GRID_X * 2.0f, GRID_Y * 2.0f, GRID_Z * 2.0f, WHITE);
+    if (env->task == TASK_ROOM) {
+        RoomConfig* rc = (RoomConfig*)env->task_config;
+        DrawCubeWires((Vector3){0, 0, 0.5f * rc->room_z}, rc->room_x, rc->room_y, rc->room_z, YELLOW);
+    }
 
     // Draw drones
     for (int i = 0; i < env->num_agents; i++) {
@@ -708,7 +712,7 @@ void puf_render(DroneEnv* env) {
     y += 18;
     DrawText("Mouse wheel: Zoom in/out", 10, y, 16, LIGHTGRAY);
     y += 18;
-    DrawText("Tab: Next task (hover/race/sphere/cube/flag)", 10, y, 16, LIGHTGRAY);
+    DrawText("Tab: Next task (hover/race/sphere/cube/flag/room)", 10, y, 16, LIGHTGRAY);
     y += 18;
     DrawText(TextFormat("I: Inspect mode [%s]", inspect_mode ? "ON" : "OFF"), 10, y, 16,
              inspect_mode ? PUFF_GREEN : LIGHTGRAY);
