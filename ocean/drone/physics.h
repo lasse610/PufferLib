@@ -372,3 +372,162 @@ static inline void physics_step(Physics* phys, float* actions) {
         }
     }
 }
+
+// CTBR: collective thrust + body rates, the interface of a Betaflight-style flight
+// controller. The policy outputs [thrust, roll rate, pitch rate, yaw rate] in [-1, 1];
+// a rate controller runs at the physics rate (every DT) and mixes into per-motor
+// thrust. It uses the airframe's NOMINAL constants, while the simulated drone is
+// domain-randomized around them, like real firmware.
+//
+// thrust: 0 = hover (nominal m*g), +1 = all motors at max_rpm, -1 = zero thrust.
+// rates:  +-1 = +-max_rate rad/s.
+
+typedef struct {
+    float mass, ixx, iyy, izz, arm_len, k_thrust, k_drag, max_rpm;
+    float max_rate;   // rad/s at action +-1
+    float kp;         // 1/s: angular accel per rad/s of rate error
+    float ki;         // 1/s^2
+    float kd;         // dimensionless, D on measured rate
+    float i_limit;    // rad/s*s, integrator clamp
+    float idle_frac;  // minimum motor RPM as a fraction of max_rpm (ESC idle)
+} CtbrConfig;
+
+// Per-drone controller memory (integrator and previous measured rate), SoA like Statev.
+typedef struct {
+    vf ix, iy, iz;
+    vf pwx, pwy, pwz;
+} CtbrStatev;
+
+static inline CtbrStatev* ctbr_alloc(int num_drones) {
+    int num_blocks = (num_drones + DRONE_LANES - 1) / DRONE_LANES;
+    CtbrStatev* c = (CtbrStatev*)aligned_alloc(32, num_blocks * sizeof(CtbrStatev));
+    memset(c, 0, num_blocks * sizeof(CtbrStatev));
+    return c;
+}
+
+static inline void ctbr_reset_drone(CtbrStatev* c, int i, Vec3 omega) {
+    CtbrStatev* cb = &c[i / DRONE_LANES];
+    int l = i % DRONE_LANES;
+    cb->ix[l] = 0.0f;
+    cb->iy[l] = 0.0f;
+    cb->iz[l] = 0.0f;
+    cb->pwx[l] = omega.x;
+    cb->pwy[l] = omega.y;
+    cb->pwz[l] = omega.z;
+}
+
+static inline float ctbr_clampf(float v, float lo, float hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+// One controller update for one drone: action + measured rate -> 4 target RPMs.
+// Motor layout and torque signs match compute_derivatives().
+static inline void ctbr_motor_rpms(const CtbrConfig* cfg, const float a[4],
+        float wx, float wy, float wz, float* ix, float* iy, float* iz,
+        float* pwx, float* pwy, float* pwz, float out_rpm[4]) {
+    float t_hover = cfg->mass * BASE_GRAVITY;
+    float t_motor_max = cfg->k_thrust * cfg->max_rpm * cfg->max_rpm;
+    float t_motor_min = cfg->k_thrust * (cfg->idle_frac * cfg->max_rpm) * (cfg->idle_frac * cfg->max_rpm);
+    float t_max = 4.0f * t_motor_max;
+    float thrust = a[0] >= 0.0f ? t_hover + a[0] * (t_max - t_hover) : t_hover * (1.0f + a[0]);
+
+    float ex = a[1] * cfg->max_rate - wx;
+    float ey = a[2] * cfg->max_rate - wy;
+    float ez = a[3] * cfg->max_rate - wz;
+    *ix = ctbr_clampf(*ix + ex * DT, -cfg->i_limit, cfg->i_limit);
+    *iy = ctbr_clampf(*iy + ey * DT, -cfg->i_limit, cfg->i_limit);
+    *iz = ctbr_clampf(*iz + ez * DT, -cfg->i_limit, cfg->i_limit);
+    float dwx = (wx - *pwx) / DT, dwy = (wy - *pwy) / DT, dwz = (wz - *pwz) / DT;
+    *pwx = wx; *pwy = wy; *pwz = wz;
+
+    // Desired angular acceleration -> torque with nominal inertia + gyroscopic feedforward.
+    float alx = cfg->kp * ex + cfg->ki * *ix - cfg->kd * dwx;
+    float aly = cfg->kp * ey + cfg->ki * *iy - cfg->kd * dwy;
+    float alz = cfg->kp * ez + cfg->ki * *iz - cfg->kd * dwz;
+    float tx = cfg->ixx * alx - (cfg->iyy - cfg->izz) * wy * wz;
+    float ty = cfg->iyy * aly - (cfg->izz - cfg->ixx) * wz * wx;
+    float tz = cfg->izz * alz - (cfg->ixx - cfg->iyy) * wx * wy;
+
+    // Invert the mixer: tau_x = af*(T2+T3-T0-T1), tau_y = af*(T1+T2-T0-T3),
+    // tau_z = k_drag*(-T0+T1-T2+T3), thrust = sum(T).
+    float af = cfg->arm_len * 0.70710678f;
+    float ra = tx / af, rb = ty / af, rc = tz / cfg->k_drag;
+    float T[4] = {
+        0.25f * (thrust - ra - rb - rc),
+        0.25f * (thrust - ra + rb + rc),
+        0.25f * (thrust + ra + rb - rc),
+        0.25f * (thrust + ra - rb + rc),
+    };
+
+    // Airmode-style desaturation: shift all motors together to keep the torque
+    // (attitude authority) and give up collective thrust first; if the spread itself
+    // exceeds the motor range, scale the torque part down.
+    float lo = T[0], hi = T[0];
+    for (int k = 1; k < 4; k++) {
+        lo = T[k] < lo ? T[k] : lo;
+        hi = T[k] > hi ? T[k] : hi;
+    }
+    float span = hi - lo, range = t_motor_max - t_motor_min;
+    if (span > range) {
+        float mean = 0.25f * (T[0] + T[1] + T[2] + T[3]);
+        float s = range / span;
+        for (int k = 0; k < 4; k++) T[k] = mean + (T[k] - mean) * s;
+        lo = mean + (lo - mean) * s;
+        hi = mean + (hi - mean) * s;
+    }
+    float shift = 0.0f;
+    if (hi > t_motor_max) shift = t_motor_max - hi;
+    if (lo + shift < t_motor_min) shift = t_motor_min - lo;
+    for (int k = 0; k < 4; k++) {
+        float t = ctbr_clampf(T[k] + shift, t_motor_min, t_motor_max);
+        out_rpm[k] = sqrtf(t / cfg->k_thrust);
+    }
+}
+
+static inline void physics_step_ctbr(Physics* phys, float* actions, CtbrStatev* ctrl,
+        const CtbrConfig* cfg) {
+    for (int base = 0; base < phys->num_drones; base += DRONE_LANES) {
+        int lanes = phys->num_drones - base;
+        if (lanes > DRONE_LANES) lanes = DRONE_LANES;
+
+        Statev* s = &phys->state[base / DRONE_LANES];
+        const Paramsv* p = &phys->params[base / DRONE_LANES];
+        CtbrStatev* c = &ctrl[base / DRONE_LANES];
+
+        float act[DRONE_LANES][4];
+        for (int l = 0; l < DRONE_LANES; l++) {
+            int idx = base + (l < lanes ? l : 0);
+            float* a = &actions[4 * idx];
+            clamp4(a, -1.0f, 1.0f);
+            for (int k = 0; k < 4; k++) act[l][k] = a[k];
+        }
+
+        for (int sub = 0; sub < ACTION_SUBSTEPS; sub++) {
+            vf target_rpms[4];
+            for (int l = 0; l < DRONE_LANES; l++) {
+                // Vector lanes are not addressable: copy controller memory out and back.
+                float rpm[4];
+                float ix = c->ix[l], iy = c->iy[l], iz = c->iz[l];
+                float pwx = c->pwx[l], pwy = c->pwy[l], pwz = c->pwz[l];
+                ctbr_motor_rpms(cfg, act[l], s->omega.x[l], s->omega.y[l], s->omega.z[l],
+                    &ix, &iy, &iz, &pwx, &pwy, &pwz, rpm);
+                c->ix[l] = ix; c->iy[l] = iy; c->iz[l] = iz;
+                c->pwx[l] = pwx; c->pwy[l] = pwy; c->pwz[l] = pwz;
+                for (int k = 0; k < 4; k++) target_rpms[k][l] = rpm[k];
+            }
+
+            if (phys->integrator == INTEGRATOR_RK2) {
+                rk2_step(s, p, target_rpms, DT);
+            } else {
+                rk4_step(s, p, target_rpms, DT);
+            }
+
+            vclamp3(&s->vel, -p->max_vel, p->max_vel);
+            vclamp3(&s->omega, -p->max_omega, p->max_omega);
+
+            for (int k = 0; k < 4; k++) {
+                s->rpms[k] = vclampf(s->rpms[k], (vf){0}, p->max_rpm);
+            }
+        }
+    }
+}

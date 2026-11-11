@@ -38,6 +38,20 @@ typedef enum {
 
 #define NUM_TASKS 5
 
+typedef enum {
+    ACTION_MOTOR = 0, // 4 direct motor commands (upstream default)
+    ACTION_CTBR = 1,  // collective thrust + body rates through a rate controller
+} ActionMode;
+
+// Observation/action delay ring size: up to DRONE_MAX_LATENCY policy steps (10 ms each).
+#define DRONE_MAX_LATENCY 8
+#define DRONE_HIST (DRONE_MAX_LATENCY + 1)
+
+// Default rate-controller gains per profile (see physics.h CTBR); tuned on step
+// responses: whoop ~60 ms to 90% with ~3% overshoot, Crazyflie ~240 ms (slow motors).
+static const float CTBR_DEFAULT_KP[NUM_DRONE_PROFILES] = {16.0f, 60.0f};
+static const float CTBR_DEFAULT_KD[NUM_DRONE_PROFILES] = {1.0f, 1.0f};
+
 typedef struct {
     float dist;
     float prev_dist;
@@ -93,6 +107,27 @@ struct Env {
     // Physics integrator (0=RK4, 1=RK2)
     int integrator;
 
+    // Airframe, action interface, and sensing realism. Defaults (crazyflie, motor,
+    // no latency, no noise) reproduce the upstream env exactly.
+    int profile_id;
+    DroneProfile profile;
+    int action_mode;
+    CtbrConfig ctbr;
+    void* ctbr_state;       // CtbrStatev*, host-only (GCC vectors)
+    int obs_latency_min, obs_latency_max;  // policy steps, sampled per episode
+    int act_latency_min, act_latency_max;
+    float obs_noise_pos;    // m, std on the drone position (target offset)
+    float obs_noise_vel;    // m/s
+    float obs_noise_att;    // rad, std of a random small rotation
+    float obs_noise_omega;  // rad/s
+    int* obs_latency;       // [num_agents]
+    int* act_latency;
+    int* hist_head;
+    int* hist_fresh;        // 1 after reset: fill the rings with the first sample
+    float* obs_hist;        // [num_agents][DRONE_HIST][OBS_SIZE]
+    float* act_hist;        // [num_agents][DRONE_HIST][4]
+    float* act_cmd;         // [num_agents][4] actions actually applied this tick
+
     // Cached task configs so TAB can switch hover/race/sphere/cube/flag.
     float hover_target_dist;
     float alpha_hover;
@@ -124,6 +159,28 @@ void init(DroneEnv* env) {
     env->physics = calloc(1, sizeof(Physics));
     physics_init((Physics*)env->physics, env->num_agents, env->integrator);
     env->log = (Log){0};
+
+    int n = env->num_agents;
+    env->ctbr_state = ctbr_alloc(n);
+    env->obs_latency = (int*)calloc(n, sizeof(int));
+    env->act_latency = (int*)calloc(n, sizeof(int));
+    env->hist_head = (int*)calloc(n, sizeof(int));
+    env->hist_fresh = (int*)calloc(n, sizeof(int));
+    env->obs_hist = (float*)calloc((size_t)n * DRONE_HIST * OBS_SIZE, sizeof(float));
+    env->act_hist = (float*)calloc((size_t)n * DRONE_HIST * 4, sizeof(float));
+    env->act_cmd = (float*)calloc((size_t)n * 4, sizeof(float));
+}
+
+static inline int drone_sample_latency(DroneEnv* env, int lo, int hi) {
+    if (hi <= lo) return lo;
+    return lo + (int)(rand_r(&env->rng) % (unsigned int)(hi - lo + 1));
+}
+
+// Sensing pipeline is idealized (upstream behaviour) when there is no delay and no noise.
+static inline bool drone_ideal_obs(const DroneEnv* env) {
+    return env->obs_latency_max == 0 && env->obs_noise_pos == 0.0f &&
+        env->obs_noise_vel == 0.0f && env->obs_noise_att == 0.0f &&
+        env->obs_noise_omega == 0.0f;
 }
 
 void add_log(DroneEnv* env, int idx, StepCache* cache) {
@@ -140,17 +197,89 @@ void reset_agent(DroneEnv* env, int idx) {
     memset(agent, 0, sizeof(Drone));
     agent->target = target;
 
-    init_drone(agent, &env->rng, env->dr);
+    init_drone(agent, &env->rng, env->dr, &env->profile);
     task_reset(env, agent, idx);
     physics_set_drone((Physics*)env->physics, idx, &agent->params, &agent->state);
     agent->prev_pos = agent->state.pos;
+
+    ctbr_reset_drone((CtbrStatev*)env->ctbr_state, idx, agent->state.omega);
+    env->obs_latency[idx] = drone_sample_latency(env, env->obs_latency_min, env->obs_latency_max);
+    env->act_latency[idx] = drone_sample_latency(env, env->act_latency_min, env->act_latency_max);
+    env->hist_fresh[idx] = 1;  // observation ring is refilled with the first sample
+    // Before its first command arrives the FC holds the neutral command (hover/centered).
+    memset(&env->act_hist[(size_t)idx * DRONE_HIST * 4], 0, DRONE_HIST * 4 * sizeof(float));
+}
+
+// What an external tracker + flight controller would report: the true state plus
+// position/velocity/attitude/gyro noise. Only used when noise is configured.
+static Drone drone_sensed(DroneEnv* env, const Drone* d) {
+    Drone s = *d;
+    s.state.pos.x += env->obs_noise_pos * rndn(&env->rng);
+    s.state.pos.y += env->obs_noise_pos * rndn(&env->rng);
+    s.state.pos.z += env->obs_noise_pos * rndn(&env->rng);
+    s.state.vel.x += env->obs_noise_vel * rndn(&env->rng);
+    s.state.vel.y += env->obs_noise_vel * rndn(&env->rng);
+    s.state.vel.z += env->obs_noise_vel * rndn(&env->rng);
+    s.state.omega.x += env->obs_noise_omega * rndn(&env->rng);
+    s.state.omega.y += env->obs_noise_omega * rndn(&env->rng);
+    s.state.omega.z += env->obs_noise_omega * rndn(&env->rng);
+    if (env->obs_noise_att > 0.0f) {
+        Quat dq = {1.0f,
+            0.5f * env->obs_noise_att * rndn(&env->rng),
+            0.5f * env->obs_noise_att * rndn(&env->rng),
+            0.5f * env->obs_noise_att * rndn(&env->rng)};
+        float n = sqrtf(dq.w * dq.w + dq.x * dq.x + dq.y * dq.y + dq.z * dq.z);
+        dq = (Quat){dq.w / n, dq.x / n, dq.y / n, dq.z / n};
+        s.state.quat = quat_mul(s.state.quat, dq);
+    }
+    return s;
 }
 
 void compute_observations(DroneEnv* env) {
     bool is_race = (env->task == TASK_RACE);
-    for (int i = 0; i < env->num_agents; i++)
-        compute_drone_observations(&env->drones[i],
-            env->agents[i].observations, is_race);
+    if (drone_ideal_obs(env)) {
+        for (int i = 0; i < env->num_agents; i++)
+            compute_drone_observations(&env->drones[i],
+                env->agents[i].observations, is_race);
+        return;
+    }
+    for (int i = 0; i < env->num_agents; i++) {
+        Drone sensed = drone_sensed(env, &env->drones[i]);
+        float* ring = &env->obs_hist[(size_t)i * DRONE_HIST * OBS_SIZE];
+        int head = env->hist_head[i];
+        compute_drone_observations(&sensed, &ring[head * OBS_SIZE], is_race);
+        if (env->hist_fresh[i]) {
+            for (int h = 0; h < DRONE_HIST; h++)
+                if (h != head) memcpy(&ring[h * OBS_SIZE], &ring[head * OBS_SIZE], OBS_SIZE * sizeof(float));
+        }
+        int src = (head - env->obs_latency[i] + DRONE_HIST) % DRONE_HIST;
+        memcpy(env->agents[i].observations, &ring[src * OBS_SIZE], OBS_SIZE * sizeof(float));
+    }
+}
+
+// The actions the flight controller executes this tick: the policy output from
+// act_latency steps ago (radio link + FC delay). Clamps the policy buffer in place
+// like physics_step does, so the action-rate penalty sees the same values.
+static float* drone_applied_actions(DroneEnv* env) {
+    for (int i = 0; i < env->num_agents; i++) {
+        float* a = env->agents[i].actions;
+        clamp4(a, -1.0f, 1.0f);
+        float* ring = &env->act_hist[(size_t)i * DRONE_HIST * 4];
+        int head = env->hist_head[i];
+        memcpy(&ring[head * 4], a, 4 * sizeof(float));
+        int src = (head - env->act_latency[i] + DRONE_HIST) % DRONE_HIST;
+        memcpy(&env->act_cmd[4 * i], &ring[src * 4], 4 * sizeof(float));
+    }
+    return env->act_cmd;
+}
+
+// Rings advance once per tick, after both the action and the observation for this
+// tick were written at hist_head.
+static inline void drone_advance_hist(DroneEnv* env) {
+    for (int i = 0; i < env->num_agents; i++) {
+        env->hist_head[i] = (env->hist_head[i] + 1) % DRONE_HIST;
+        env->hist_fresh[i] = 0;
+    }
 }
 
 // Contiguous action buffer base (pufferl/puffercpu layout agents[i] stride NUM_ATNS)
@@ -166,6 +295,7 @@ void puf_reset(DroneEnv* env) {
         if (env->agents[i].rewards) env->agents[i].rewards[0] = 0.0f;
     }
     compute_observations(env);
+    drone_advance_hist(env);
 }
 
 // One ACTION_DT (100 Hz) of physics + rewards. Training calls this once.
@@ -173,7 +303,18 @@ static void drone_tick(DroneEnv* env) {
     for (int i = 0; i < env->num_agents; i++)
         env->drones[i].prev_pos = env->drones[i].state.pos;
 
-    physics_step((Physics*)env->physics, drone_actions_base(env));
+    bool ideal_act = env->action_mode == ACTION_MOTOR && env->act_latency_max == 0;
+    if (ideal_act) {
+        physics_step((Physics*)env->physics, drone_actions_base(env));
+    } else {
+        float* acts = drone_applied_actions(env);
+        if (env->action_mode == ACTION_CTBR) {
+            physics_step_ctbr((Physics*)env->physics, acts,
+                (CtbrStatev*)env->ctbr_state, &env->ctbr);
+        } else {
+            physics_step((Physics*)env->physics, acts);
+        }
+    }
 
     for (int i = 0; i < env->num_agents; i++) {
         Drone* agent = &env->drones[i];
@@ -214,6 +355,7 @@ static void drone_tick(DroneEnv* env) {
     }
 
     compute_observations(env);
+    drone_advance_hist(env);
 }
 
 void puf_step(DroneEnv* env) {
@@ -234,6 +376,17 @@ void puf_close(DroneEnv* env) {
         free(env->physics);
         env->physics = NULL;
     }
+    free(env->ctbr_state);
+    free(env->obs_latency);
+    free(env->act_latency);
+    free(env->hist_head);
+    free(env->hist_fresh);
+    free(env->obs_hist);
+    free(env->act_hist);
+    free(env->act_cmd);
+    env->ctbr_state = NULL;
+    env->obs_latency = env->act_latency = env->hist_head = env->hist_fresh = NULL;
+    env->obs_hist = env->act_hist = env->act_cmd = NULL;
 
     if (env->client != NULL) {
         close_client(env->client);
@@ -268,6 +421,11 @@ static void drone_set_task(DroneEnv* env, TaskType task) {
     if (env->drones) puf_reset(env);
 }
 
+static inline float drone_kw(Dict* kwargs, const char* key, float fallback) {
+    DictItem* item = dict_find(kwargs, key);
+    return item ? (float)item->value : fallback;
+}
+
 static TaskType drone_next_task(TaskType cur) {
     return (TaskType)(((int)cur + 1) % NUM_TASKS);
 }
@@ -286,6 +444,43 @@ void puf_init(Env* env, Dict* kwargs) {
     env->dr = dict_get(kwargs, "dr");
     env->oob_penalty = dict_get(kwargs, "oob_penalty");
     env->integrator = dict_get(kwargs, "use_rk2");
+
+    // Optional keys (absent = upstream behaviour).
+    env->profile_id = (int)drone_kw(kwargs, "drone_profile", PROFILE_CRAZYFLIE);
+    if (env->profile_id < 0 || env->profile_id >= NUM_DRONE_PROFILES) {
+        fprintf(stderr, "drone: drone_profile=%d out of range (0..%d)\n",
+                env->profile_id, NUM_DRONE_PROFILES - 1);
+        exit(1);
+    }
+    env->profile = DRONE_PROFILES[env->profile_id];
+    env->action_mode = (int)drone_kw(kwargs, "action_mode", ACTION_MOTOR);
+    const DroneProfile* pr = &env->profile;
+    float kp = drone_kw(kwargs, "rate_kp", 0.0f);
+    float kd = drone_kw(kwargs, "rate_kd", -1.0f);
+    env->ctbr = (CtbrConfig){
+        pr->mass, pr->ixx, pr->iyy, pr->izz, pr->arm_len, pr->k_thrust, pr->k_drag, pr->max_rpm,
+        drone_kw(kwargs, "max_rate", 10.0f),
+        kp > 0.0f ? kp : CTBR_DEFAULT_KP[env->profile_id],
+        drone_kw(kwargs, "rate_ki", 0.0f),
+        kd >= 0.0f ? kd : CTBR_DEFAULT_KD[env->profile_id],
+        drone_kw(kwargs, "rate_i_limit", 1.0f),
+        drone_kw(kwargs, "idle_frac", 0.05f),
+    };
+    env->obs_latency_min = (int)drone_kw(kwargs, "obs_latency_min", 0);
+    env->obs_latency_max = (int)drone_kw(kwargs, "obs_latency_max", 0);
+    env->act_latency_min = (int)drone_kw(kwargs, "act_latency_min", 0);
+    env->act_latency_max = (int)drone_kw(kwargs, "act_latency_max", 0);
+    if (env->obs_latency_min < 0 || env->obs_latency_max > DRONE_MAX_LATENCY ||
+            env->obs_latency_min > env->obs_latency_max ||
+            env->act_latency_min < 0 || env->act_latency_max > DRONE_MAX_LATENCY ||
+            env->act_latency_min > env->act_latency_max) {
+        fprintf(stderr, "drone: latencies must satisfy 0 <= min <= max <= %d\n", DRONE_MAX_LATENCY);
+        exit(1);
+    }
+    env->obs_noise_pos = drone_kw(kwargs, "obs_noise_pos", 0.0f);
+    env->obs_noise_vel = drone_kw(kwargs, "obs_noise_vel", 0.0f);
+    env->obs_noise_att = drone_kw(kwargs, "obs_noise_att", 0.0f);
+    env->obs_noise_omega = drone_kw(kwargs, "obs_noise_omega", 0.0f);
 
     task_fracs[TASK_HOVER] = dict_get(kwargs, "hover_frac");
     task_fracs[TASK_RACE] = dict_get(kwargs, "race_frac");

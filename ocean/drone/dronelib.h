@@ -107,6 +107,42 @@ typedef struct {
     float inv_k_mot;
 } Params;
 
+// Nominal physical constants of one airframe. dr randomizes around these per episode.
+typedef struct {
+    float mass;
+    float ixx, iyy, izz;
+    float arm_len;
+    float k_thrust;
+    float k_ang_damp;
+    float k_drag;
+    float b_drag;
+    float max_rpm;
+    float max_vel;
+    float max_omega;
+    float k_mot;
+} DroneProfile;
+
+typedef enum {
+    PROFILE_CRAZYFLIE = 0,
+    PROFILE_WHOOP75 = 1,
+} DroneProfileId;
+
+// Field order: mass, ixx, iyy, izz, arm_len, k_thrust, k_ang_damp, k_drag, b_drag,
+// max_rpm, max_vel, max_omega, k_mot. Positional (nvcc compiles this as C++17).
+static const DroneProfile DRONE_PROFILES[] = {
+    // PROFILE_CRAZYFLIE: Crazyflie 2.x, the original BASE_* constants.
+    {BASE_MASS, BASE_IXX, BASE_IYY, BASE_IZZ, BASE_ARM_LEN, BASE_K_THRUST, BASE_K_ANG_DAMP,
+     BASE_K_DRAG, BASE_B_DRAG, BASE_MAX_RPM, BASE_MAX_VEL, BASE_MAX_OMEGA, BASE_K_MOT},
+    // PROFILE_WHOOP75: 75 mm 1S brushless tiny whoop (0802 motors, 40 mm props, ducts).
+    // ESTIMATES, not measurements: 30 g all-up, ~28 g peak thrust per motor at 45k loaded
+    // RPM (thrust/weight ~3.8), inertia from point masses (motors at 26.5 mm per axis plus
+    // battery/frame), 30 ms motor time constant, linear drag from the ducts. Replace with
+    // thrust-stand / swing-test numbers for the real airframe.
+    {0.030f, 1.5e-5f, 1.5e-5f, 2.6e-5f, 0.0375f, 1.38e-10f, 0.0f,
+     0.006f, 0.02f, 45000.0f, 20.0f, 35.0f, 0.03f},
+};
+#define NUM_DRONE_PROFILES 2
+
 typedef struct {
     State state;
     Params params;
@@ -129,6 +165,13 @@ static inline float clampf(float v, float min, float max) {
 
 static inline float rndf(float a, float b, unsigned int* rng) {
     return a + ((float)rand_r(rng) / (float)RAND_MAX) * (b - a);
+}
+
+// Standard normal sample (Box-Muller).
+static inline float rndn(unsigned int* rng) {
+    float u1 = rndf(1e-7f, 1.0f, rng);
+    float u2 = rndf(0.0f, 1.0f, rng);
+    return sqrtf(-2.0f * logf(u1)) * cosf(2.0f * (float)M_PI * u2);
 }
 
 static inline Vec3 add3(Vec3 a, Vec3 b) { return (Vec3){a.x + b.x, a.y + b.y, a.z + b.z}; }
@@ -203,21 +246,22 @@ static inline float rpm_hover(const Params* p) {
     return sqrtf((p->mass * p->gravity) / (4.0f * p->k_thrust));
 }
 
-static inline void init_drone(Drone* drone, unsigned int* rng, float dr) {
-    drone->params.arm_len = BASE_ARM_LEN * rndf(1.0f - dr, 1.0f + dr, rng);
-    drone->params.mass = BASE_MASS * rndf(1.0f - dr, 1.0f + dr, rng);
-    drone->params.ixx = BASE_IXX * rndf(1.0f - dr, 1.0f + dr, rng);
-    drone->params.iyy = BASE_IYY * rndf(1.0f - dr, 1.0f + dr, rng);
-    drone->params.izz = BASE_IZZ * rndf(1.0f - dr, 1.0f + dr, rng);
-    drone->params.k_thrust = BASE_K_THRUST * rndf(1.0f - dr, 1.0f + dr, rng);
-    drone->params.k_ang_damp = BASE_K_ANG_DAMP * rndf(1.0f - dr, 1.0f + dr, rng);
-    drone->params.k_drag = BASE_K_DRAG * rndf(1.0f - dr, 1.0f + dr, rng);
-    drone->params.b_drag = BASE_B_DRAG * rndf(1.0f - dr, 1.0f + dr, rng);
+static inline void init_drone(Drone* drone, unsigned int* rng, float dr,
+                              const DroneProfile* prof) {
+    drone->params.arm_len = prof->arm_len * rndf(1.0f - dr, 1.0f + dr, rng);
+    drone->params.mass = prof->mass * rndf(1.0f - dr, 1.0f + dr, rng);
+    drone->params.ixx = prof->ixx * rndf(1.0f - dr, 1.0f + dr, rng);
+    drone->params.iyy = prof->iyy * rndf(1.0f - dr, 1.0f + dr, rng);
+    drone->params.izz = prof->izz * rndf(1.0f - dr, 1.0f + dr, rng);
+    drone->params.k_thrust = prof->k_thrust * rndf(1.0f - dr, 1.0f + dr, rng);
+    drone->params.k_ang_damp = prof->k_ang_damp * rndf(1.0f - dr, 1.0f + dr, rng);
+    drone->params.k_drag = prof->k_drag * rndf(1.0f - dr, 1.0f + dr, rng);
+    drone->params.b_drag = prof->b_drag * rndf(1.0f - dr, 1.0f + dr, rng);
     drone->params.gravity = BASE_GRAVITY * rndf(0.99f, 1.01f, rng);
-    drone->params.max_rpm = BASE_MAX_RPM;
-    drone->params.max_vel = BASE_MAX_VEL;
-    drone->params.max_omega = BASE_MAX_OMEGA;
-    drone->params.k_mot = BASE_K_MOT * rndf(1.0f - dr, 1.0f + dr, rng);
+    drone->params.max_rpm = prof->max_rpm;
+    drone->params.max_vel = prof->max_vel;
+    drone->params.max_omega = prof->max_omega;
+    drone->params.k_mot = prof->k_mot * rndf(1.0f - dr, 1.0f + dr, rng);
 
     drone->params.inv_mass = 1.0f / drone->params.mass;
     drone->params.inv_ixx = 1.0f / drone->params.ixx;
