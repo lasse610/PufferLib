@@ -4,13 +4,32 @@
 # Builds the default (bf16) trainer once; bf16 checkpoints also load in the CPU viewer.
 set -euo pipefail
 . scripts/aalto_puffer_env.sh
-[ -x ./puffer_drone ] || bash build.sh drone puffer_drone
+# Always rebuild: a stale binary silently ignores env keys added since it was built.
+bash build.sh drone puffer_drone
 mkdir -p logs_ctbr
 
 REAL="--env.obs_latency_min=1 --env.obs_latency_max=3 --env.act_latency_min=1 --env.act_latency_max=2 \
 --env.obs_noise_pos=0.005 --env.obs_noise_vel=0.05 --env.obs_noise_att=0.02 --env.obs_noise_omega=0.1 --env.dr=0.1"
 
 ROOM="--env.hover_frac=0 --env.race_frac=0 --env.room_frac=1 --env.drone_profile=1 --env.action_mode=1"
+
+# Heavy domain randomization for home flight (ground/sitl showed thrust calibration, battery
+# sag and tracking-derived body rates are the big unknowns). 2 g thrust cap: gentler flight.
+HEAVY="--env.ctbr_max_thrust=2.0 --env.dr=0.15 \
+--env.obs_latency_min=1 --env.obs_latency_max=4 --env.act_latency_min=1 --env.act_latency_max=3 \
+--env.obs_noise_pos=0.008 --env.obs_noise_vel=0.1 --env.obs_noise_att=0.03 --env.obs_noise_omega=0.5 \
+--env.thrust_scale_min=0.75 --env.thrust_scale_max=1.15 --env.thrust_drift=0.1 \
+--env.thrust_curve_min=0.8 --env.thrust_curve_max=1.25 --env.rate_gain_dr=0.3 --env.rate_scale_dr=0.1 \
+--env.cmd_lag_max=0.02 --env.ext_force_dr=0.1 --env.com_offset_max=0.003 \
+--env.obs_freeze_prob=0.02 --env.obs_freeze_max=5"
+# Moderate: half the ranges, same structure.
+MODERATE="--env.ctbr_max_thrust=2.0 --env.dr=0.1 \
+--env.obs_latency_min=1 --env.obs_latency_max=3 --env.act_latency_min=1 --env.act_latency_max=2 \
+--env.obs_noise_pos=0.005 --env.obs_noise_vel=0.05 --env.obs_noise_att=0.02 --env.obs_noise_omega=0.3 \
+--env.thrust_scale_min=0.88 --env.thrust_scale_max=1.07 --env.thrust_drift=0.05 \
+--env.thrust_curve_min=0.9 --env.thrust_curve_max=1.12 --env.rate_gain_dr=0.15 --env.rate_scale_dr=0.05 \
+--env.cmd_lag_max=0.01 --env.ext_force_dr=0.05 --env.com_offset_max=0.0015 \
+--env.obs_freeze_prob=0.01 --env.obs_freeze_max=3"
 
 for name in "$@"; do
     case "$name" in
@@ -31,6 +50,10 @@ for name in "$@"; do
         R6) args="$ROOM $REAL --train.total_timesteps=250000000 --base.checkpoint_interval=50" ;;
         R7) args="$ROOM $REAL --train.total_timesteps=400000000 --train.learning_rate=0.0043 --base.checkpoint_interval=50" ;;
         R8) args="$ROOM $REAL --env.obs_latency_min=0 --env.obs_latency_max=4 --env.act_latency_min=0 --env.act_latency_max=3 --train.total_timesteps=400000000 --train.learning_rate=0.0043 --base.checkpoint_interval=50" ;;
+        H1) args="$ROOM $HEAVY --train.total_timesteps=250000000 --base.checkpoint_interval=25" ;;
+        H2) args="$ROOM $HEAVY --train.total_timesteps=400000000 --base.checkpoint_interval=25" ;;
+        H3) args="$ROOM $HEAVY --train.total_timesteps=400000000 --train.clip_coef=0.15 --base.checkpoint_interval=25" ;;
+        M1) args="$ROOM $MODERATE --train.total_timesteps=250000000 --base.checkpoint_interval=25" ;;
         R5) args="--env.hover_frac=0.5 --env.race_frac=0 --env.room_frac=0.5 --env.drone_profile=1 --env.action_mode=1 $REAL --train.total_timesteps=1000000000" ;;
         *) echo "unknown config $name" >&2; exit 1 ;;
     esac

@@ -105,6 +105,12 @@ typedef struct {
     float inv_iyy;
     float inv_izz;
     float inv_k_mot;
+
+    // External disturbances (domain randomization; zero by default): a constant force in
+    // the world frame (drafts, duct aerodynamics) and torque in the body frame (centre of
+    // mass offset, bent props).
+    float ext_fx, ext_fy, ext_fz;
+    float ext_tx, ext_ty, ext_tz;
 } Params;
 
 // Nominal physical constants of one airframe. dr randomizes around these per episode.

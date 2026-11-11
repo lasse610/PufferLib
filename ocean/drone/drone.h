@@ -129,6 +129,25 @@ struct Env {
     float* act_hist;        // [num_agents][DRONE_HIST][4]
     float* act_cmd;         // [num_agents][4] actions actually applied this tick
 
+    // Heavy domain randomization, sampled per drone per episode. All off by default; rng
+    // draws only happen for enabled keys, so the default behaviour is unchanged.
+    float thrust_scale_min, thrust_scale_max;  // extra k_thrust scale on top of dr
+    float thrust_drift;      // max fractional k_thrust change over an episode (battery sag)
+    float thrust_curve_min, thrust_curve_max;  // CTBR thrust curve exponent (1 = exact)
+    float rate_gain_dr;      // +- fraction on the rate loop kp and kd
+    float rate_scale_dr;     // +- fraction on max_rate (the FC's rates differ from the sim's)
+    float cmd_lag_max;       // s, command smoothing time constant ~ U(0, max)
+    float ext_force_dr;      // constant world force per axis ~ U(-x, x) * m g
+    float com_offset_max;    // m, centre of mass offset per body axis -> torque m g * offset
+    float obs_freeze_prob;   // per step: a tracking dropout starts ...
+    int obs_freeze_max;      // ... and freezes the observation for U(1, max) steps
+    CtbrConfig* ctbr_drone;  // [num_agents] per-drone rate loop / thrust model
+    float* k_thrust0;        // [num_agents] k_thrust at episode start
+    float* thrust_drift_rate;// [num_agents] fractional k_thrust change per step
+    float* cmd_alpha;        // [num_agents] smoothing factor per step (1 = no lag)
+    float* cmd_filt;         // [num_agents][4]
+    int* obs_frozen;         // [num_agents] frozen observation steps left
+
     // Cached task configs so TAB can switch hover/race/sphere/cube/flag.
     float hover_target_dist;
     float alpha_hover;
@@ -176,6 +195,59 @@ void init(DroneEnv* env) {
     env->obs_hist = (float*)calloc((size_t)n * DRONE_HIST * OBS_SIZE, sizeof(float));
     env->act_hist = (float*)calloc((size_t)n * DRONE_HIST * 4, sizeof(float));
     env->act_cmd = (float*)calloc((size_t)n * 4, sizeof(float));
+    env->ctbr_drone = (CtbrConfig*)calloc(n, sizeof(CtbrConfig));
+    env->k_thrust0 = (float*)calloc(n, sizeof(float));
+    env->thrust_drift_rate = (float*)calloc(n, sizeof(float));
+    env->cmd_alpha = (float*)calloc(n, sizeof(float));
+    env->cmd_filt = (float*)calloc((size_t)n * 4, sizeof(float));
+    env->obs_frozen = (int*)calloc(n, sizeof(int));
+    for (int i = 0; i < n; i++) {
+        env->ctbr_drone[i] = env->ctbr;
+        env->cmd_alpha[i] = 1.0f;
+    }
+}
+
+// Per-episode domain randomization of one drone (keys in config/drone.ini).
+static void drone_randomize(DroneEnv* env, int idx) {
+    Drone* agent = &env->drones[idx];
+    Params* p = &agent->params;
+    unsigned int* rng = &env->rng;
+    float mg = p->mass * p->gravity;
+    if (env->thrust_scale_min != 1.0f || env->thrust_scale_max != 1.0f)
+        p->k_thrust *= rndf(env->thrust_scale_min, env->thrust_scale_max, rng);
+    env->k_thrust0[idx] = p->k_thrust;
+    // Battery sag mostly lowers thrust over a flight; allow a little upward drift too.
+    env->thrust_drift_rate[idx] = env->thrust_drift > 0.0f
+        ? rndf(-env->thrust_drift, 0.3f * env->thrust_drift, rng) / (float)task_horizon(env) : 0.0f;
+    if (env->ext_force_dr > 0.0f) {
+        p->ext_fx = mg * rndf(-env->ext_force_dr, env->ext_force_dr, rng);
+        p->ext_fy = mg * rndf(-env->ext_force_dr, env->ext_force_dr, rng);
+        p->ext_fz = mg * rndf(-env->ext_force_dr, env->ext_force_dr, rng);
+    }
+    if (env->com_offset_max > 0.0f) {
+        // Thrust m g along body z applied at the centre of mass offset (ox, oy).
+        float ox = rndf(-env->com_offset_max, env->com_offset_max, rng);
+        float oy = rndf(-env->com_offset_max, env->com_offset_max, rng);
+        p->ext_tx = oy * mg;
+        p->ext_ty = -ox * mg;
+    }
+    CtbrConfig* c = &env->ctbr_drone[idx];
+    *c = env->ctbr;
+    if (env->rate_gain_dr > 0.0f) {
+        c->kp *= rndf(1.0f - env->rate_gain_dr, 1.0f + env->rate_gain_dr, rng);
+        c->kd *= rndf(1.0f - env->rate_gain_dr, 1.0f + env->rate_gain_dr, rng);
+    }
+    if (env->rate_scale_dr > 0.0f)
+        c->max_rate *= rndf(1.0f - env->rate_scale_dr, 1.0f + env->rate_scale_dr, rng);
+    if (env->thrust_curve_min != 1.0f || env->thrust_curve_max != 1.0f)
+        c->thrust_curve = rndf(env->thrust_curve_min, env->thrust_curve_max, rng);
+    env->cmd_alpha[idx] = 1.0f;
+    if (env->cmd_lag_max > 0.0f) {
+        float tau = rndf(0.0f, env->cmd_lag_max, rng);
+        env->cmd_alpha[idx] = tau > 1e-4f ? 1.0f - expf(-ACTION_DT / tau) : 1.0f;
+    }
+    memset(&env->cmd_filt[4 * idx], 0, 4 * sizeof(float));
+    env->obs_frozen[idx] = 0;
 }
 
 static inline int drone_sample_latency(DroneEnv* env, int lo, int hi) {
@@ -187,7 +259,7 @@ static inline int drone_sample_latency(DroneEnv* env, int lo, int hi) {
 static inline bool drone_ideal_obs(const DroneEnv* env) {
     return env->obs_latency_max == 0 && env->obs_noise_pos == 0.0f &&
         env->obs_noise_vel == 0.0f && env->obs_noise_att == 0.0f &&
-        env->obs_noise_omega == 0.0f;
+        env->obs_noise_omega == 0.0f && env->obs_freeze_prob == 0.0f;
 }
 
 void add_log(DroneEnv* env, int idx, StepCache* cache) {
@@ -205,6 +277,7 @@ void reset_agent(DroneEnv* env, int idx) {
     agent->target = target;
 
     init_drone(agent, &env->rng, env->dr, &env->profile);
+    drone_randomize(env, idx);
     task_reset(env, agent, idx);
     physics_set_drone((Physics*)env->physics, idx, &agent->params, &agent->state);
     agent->prev_pos = agent->state.pos;
@@ -259,6 +332,18 @@ void compute_observations(DroneEnv* env) {
             for (int h = 0; h < DRONE_HIST; h++)
                 if (h != head) memcpy(&ring[h * OBS_SIZE], &ring[head * OBS_SIZE], OBS_SIZE * sizeof(float));
         }
+        // Tracking dropout: the policy keeps seeing its last observation.
+        if (!env->hist_fresh[i]) {
+            if (env->obs_frozen[i] > 0) {
+                env->obs_frozen[i]--;
+                continue;
+            }
+            if (env->obs_freeze_prob > 0.0f && rndf(0.0f, 1.0f, &env->rng) < env->obs_freeze_prob) {
+                env->obs_frozen[i] = env->obs_freeze_max > 1
+                    ? (int)(rand_r(&env->rng) % (unsigned int)env->obs_freeze_max) : 0;
+                continue;
+            }
+        }
         int src = (head - env->obs_latency[i] + DRONE_HIST) % DRONE_HIST;
         memcpy(env->agents[i].observations, &ring[src * OBS_SIZE], OBS_SIZE * sizeof(float));
     }
@@ -275,7 +360,15 @@ static float* drone_applied_actions(DroneEnv* env) {
         int head = env->hist_head[i];
         memcpy(&ring[head * 4], a, 4 * sizeof(float));
         int src = (head - env->act_latency[i] + DRONE_HIST) % DRONE_HIST;
-        memcpy(&env->act_cmd[4 * i], &ring[src * 4], 4 * sizeof(float));
+        float* cmd = &env->act_cmd[4 * i];
+        memcpy(cmd, &ring[src * 4], 4 * sizeof(float));
+        if (env->cmd_alpha[i] < 1.0f) {  // FC setpoint smoothing (rates and collective)
+            float* f = &env->cmd_filt[4 * i];
+            for (int k = 0; k < 4; k++) {
+                f[k] += env->cmd_alpha[i] * (cmd[k] - f[k]);
+                cmd[k] = f[k];
+            }
+        }
     }
     return env->act_cmd;
 }
@@ -310,14 +403,21 @@ static void drone_tick(DroneEnv* env) {
     for (int i = 0; i < env->num_agents; i++)
         env->drones[i].prev_pos = env->drones[i].state.pos;
 
-    bool ideal_act = env->action_mode == ACTION_MOTOR && env->act_latency_max == 0;
+    if (env->thrust_drift > 0.0f) {
+        for (int i = 0; i < env->num_agents; i++)
+            physics_set_k_thrust((Physics*)env->physics, i, env->k_thrust0[i] *
+                (1.0f + env->thrust_drift_rate[i] * (float)env->drones[i].episode_length));
+    }
+
+    bool ideal_act = env->action_mode == ACTION_MOTOR && env->act_latency_max == 0 &&
+        env->cmd_lag_max == 0.0f;
     if (ideal_act) {
         physics_step((Physics*)env->physics, drone_actions_base(env));
     } else {
         float* acts = drone_applied_actions(env);
         if (env->action_mode == ACTION_CTBR) {
             physics_step_ctbr((Physics*)env->physics, acts,
-                (CtbrStatev*)env->ctbr_state, &env->ctbr);
+                (CtbrStatev*)env->ctbr_state, env->ctbr_drone);
         } else {
             physics_step((Physics*)env->physics, acts);
         }
@@ -391,6 +491,15 @@ void puf_close(DroneEnv* env) {
     free(env->obs_hist);
     free(env->act_hist);
     free(env->act_cmd);
+    free(env->ctbr_drone);
+    free(env->k_thrust0);
+    free(env->thrust_drift_rate);
+    free(env->cmd_alpha);
+    free(env->cmd_filt);
+    free(env->obs_frozen);
+    env->ctbr_drone = NULL;
+    env->k_thrust0 = env->thrust_drift_rate = env->cmd_alpha = env->cmd_filt = NULL;
+    env->obs_frozen = NULL;
     env->ctbr_state = NULL;
     env->obs_latency = env->act_latency = env->hist_head = env->hist_fresh = NULL;
     env->obs_hist = env->act_hist = env->act_cmd = NULL;
@@ -485,7 +594,21 @@ void puf_init(Env* env, Dict* kwargs) {
         kd >= 0.0f ? kd : CTBR_DEFAULT_KD[env->profile_id],
         drone_kw(kwargs, "rate_i_limit", 1.0f),
         drone_kw(kwargs, "idle_frac", 0.05f),
+        drone_kw(kwargs, "ctbr_max_thrust", 0.0f),
+        1.0f,
     };
+    env->thrust_scale_min = drone_kw(kwargs, "thrust_scale_min", 1.0f);
+    env->thrust_scale_max = drone_kw(kwargs, "thrust_scale_max", 1.0f);
+    env->thrust_drift = drone_kw(kwargs, "thrust_drift", 0.0f);
+    env->thrust_curve_min = drone_kw(kwargs, "thrust_curve_min", 1.0f);
+    env->thrust_curve_max = drone_kw(kwargs, "thrust_curve_max", 1.0f);
+    env->rate_gain_dr = drone_kw(kwargs, "rate_gain_dr", 0.0f);
+    env->rate_scale_dr = drone_kw(kwargs, "rate_scale_dr", 0.0f);
+    env->cmd_lag_max = drone_kw(kwargs, "cmd_lag_max", 0.0f);
+    env->ext_force_dr = drone_kw(kwargs, "ext_force_dr", 0.0f);
+    env->com_offset_max = drone_kw(kwargs, "com_offset_max", 0.0f);
+    env->obs_freeze_prob = drone_kw(kwargs, "obs_freeze_prob", 0.0f);
+    env->obs_freeze_max = (int)drone_kw(kwargs, "obs_freeze_max", 1.0f);
     env->obs_latency_min = (int)drone_kw(kwargs, "obs_latency_min", 0);
     env->obs_latency_max = (int)drone_kw(kwargs, "obs_latency_max", 0);
     env->act_latency_min = (int)drone_kw(kwargs, "act_latency_min", 0);

@@ -53,6 +53,8 @@ typedef struct {
     vf inv_iyy;
     vf inv_izz;
     vf inv_k_mot;
+    vf ext_fx, ext_fy, ext_fz;   // world frame, N
+    vf ext_tx, ext_ty, ext_tz;   // body frame, N m
 } Paramsv;
 
 typedef struct {
@@ -162,9 +164,9 @@ static inline void compute_derivatives(Statev* state, const Paramsv* params, con
 
     d->vel = state->vel;
     d->v_dot = (Vec3v){
-        (F_prop.x - params->b_drag * state->vel.x) * params->inv_mass,
-        (F_prop.y - params->b_drag * state->vel.y) * params->inv_mass,
-        ((F_prop.z - params->b_drag * state->vel.z) * params->inv_mass) - params->gravity,
+        (F_prop.x - params->b_drag * state->vel.x + params->ext_fx) * params->inv_mass,
+        (F_prop.y - params->b_drag * state->vel.y + params->ext_fy) * params->inv_mass,
+        ((F_prop.z - params->b_drag * state->vel.z + params->ext_fz) * params->inv_mass) - params->gravity,
     };
 
     Quatv omega_q = (Quatv){(vf){0}, state->omega.x, state->omega.y, state->omega.z};
@@ -188,9 +190,9 @@ static inline void compute_derivatives(Statev* state, const Paramsv* params, con
     };
 
     d->w_dot = (Vec3v){
-        (tau_prop.x + tau_aero.x + tau_iner.x) * params->inv_ixx,
-        (tau_prop.y + tau_aero.y + tau_iner.y) * params->inv_iyy,
-        (tau_prop.z + tau_aero.z + tau_iner.z) * params->inv_izz,
+        (tau_prop.x + tau_aero.x + tau_iner.x + params->ext_tx) * params->inv_ixx,
+        (tau_prop.y + tau_aero.y + tau_iner.y + params->ext_ty) * params->inv_iyy,
+        (tau_prop.z + tau_aero.z + tau_iner.z + params->ext_tz) * params->inv_izz,
     };
 }
 
@@ -312,6 +314,12 @@ static inline void physics_set_drone(Physics* phys, int i, const Params* p, cons
     pv->inv_iyy[l] = p->inv_iyy;
     pv->inv_izz[l] = p->inv_izz;
     pv->inv_k_mot[l] = p->inv_k_mot;
+    pv->ext_fx[l] = p->ext_fx;
+    pv->ext_fy[l] = p->ext_fy;
+    pv->ext_fz[l] = p->ext_fz;
+    pv->ext_tx[l] = p->ext_tx;
+    pv->ext_ty[l] = p->ext_ty;
+    pv->ext_tz[l] = p->ext_tz;
 
     Statev* sv = &phys->state[b];
     set3(&sv->pos, l, st->pos);
@@ -319,6 +327,11 @@ static inline void physics_set_drone(Physics* phys, int i, const Params* p, cons
     setq(&sv->quat, l, st->quat);
     set3(&sv->omega, l, st->omega);
     for (int k = 0; k < 4; k++) sv->rpms[k][l] = st->rpms[k];
+}
+
+// Change the thrust coefficient of one drone mid-episode (battery sag drift).
+static inline void physics_set_k_thrust(Physics* phys, int i, float k_thrust) {
+    phys->params[i / DRONE_LANES].k_thrust[i % DRONE_LANES] = k_thrust;
 }
 
 static inline State physics_get_state(const Physics* phys, int i) {
@@ -390,6 +403,12 @@ typedef struct {
     float kd;         // dimensionless, D on measured rate
     float i_limit;    // rad/s*s, integrator clamp
     float idle_frac;  // minimum motor RPM as a fraction of max_rpm (ESC idle)
+    // Optional (0 = off): cap on collective thrust in units of m*g, so action +1 means
+    // max_thrust_ratio * m g instead of all motors at max_rpm.
+    float max_thrust_ratio;
+    // Optional (0 or 1 = exact): thrust curve error. The thrust the drone produces is
+    // t_hover * (requested / t_hover)^thrust_curve, like a wrong throttle->thrust model.
+    float thrust_curve;
 } CtbrConfig;
 
 // Per-drone controller memory (integrator and previous measured rate), SoA like Statev.
@@ -429,7 +448,11 @@ static inline void ctbr_motor_rpms(const CtbrConfig* cfg, const float a[4],
     float t_motor_max = cfg->k_thrust * cfg->max_rpm * cfg->max_rpm;
     float t_motor_min = cfg->k_thrust * (cfg->idle_frac * cfg->max_rpm) * (cfg->idle_frac * cfg->max_rpm);
     float t_max = 4.0f * t_motor_max;
+    if (cfg->max_thrust_ratio > 0.0f && cfg->max_thrust_ratio * t_hover < t_max)
+        t_max = cfg->max_thrust_ratio * t_hover;
     float thrust = a[0] >= 0.0f ? t_hover + a[0] * (t_max - t_hover) : t_hover * (1.0f + a[0]);
+    if (cfg->thrust_curve > 0.0f && cfg->thrust_curve != 1.0f && thrust > 0.0f)
+        thrust = t_hover * powf(thrust / t_hover, cfg->thrust_curve);
 
     float ex = a[1] * cfg->max_rate - wx;
     float ey = a[2] * cfg->max_rate - wy;
@@ -484,8 +507,9 @@ static inline void ctbr_motor_rpms(const CtbrConfig* cfg, const float a[4],
     }
 }
 
+// cfgs[i] is drone i's controller config (per-drone randomization of gains/thrust).
 static inline void physics_step_ctbr(Physics* phys, float* actions, CtbrStatev* ctrl,
-        const CtbrConfig* cfg) {
+        const CtbrConfig* cfgs) {
     for (int base = 0; base < phys->num_drones; base += DRONE_LANES) {
         int lanes = phys->num_drones - base;
         if (lanes > DRONE_LANES) lanes = DRONE_LANES;
@@ -509,6 +533,7 @@ static inline void physics_step_ctbr(Physics* phys, float* actions, CtbrStatev* 
                 float rpm[4];
                 float ix = c->ix[l], iy = c->iy[l], iz = c->iz[l];
                 float pwx = c->pwx[l], pwy = c->pwy[l], pwz = c->pwz[l];
+                const CtbrConfig* cfg = &cfgs[base + (l < lanes ? l : 0)];
                 ctbr_motor_rpms(cfg, act[l], s->omega.x[l], s->omega.y[l], s->omega.z[l],
                     &ix, &iy, &iz, &pwx, &pwy, &pwz, rpm);
                 c->ix[l] = ix; c->iy[l] = iy; c->iz[l] = iz;

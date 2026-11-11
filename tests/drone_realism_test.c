@@ -112,7 +112,122 @@ static void run(int obs_lat, int act_lat, int mode, int slot, int shift) {
     puf_close(&env);
 }
 
+// One whoop in the room task with extra config keys; returns the env (caller closes).
+static Env* make_env(const char** keys, const float* vals, int n, float* obs, float* act,
+                     float* rew, float* term) {
+    Dict kw = {0};
+    const char* base_keys[] = {"num_drones", "alpha_vel", "alpha_omega", "alpha_action", "dr",
+        "oob_penalty", "use_rk2", "hover_frac", "race_frac", "sphere_frac", "cube_frac",
+        "flag_frac", "hover_target_dist", "alpha_hover", "hover_alpha_dist", "sphere_radius",
+        "hover_horizon", "max_rings", "ring_reward", "race_alpha_dist", "race_horizon"};
+    float base_vals[] = {1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 5, 0.1f, 0.5f, 4, 1024, 10, 1, 0.9f, 2048};
+    for (int i = 0; i < 21; i++) dict_set(&kw, base_keys[i], base_vals[i]);
+    dict_set(&kw, "action_mode", ACTION_CTBR);
+    dict_set(&kw, "drone_profile", PROFILE_WHOOP75);
+    for (int i = 0; i < n; i++) dict_set(&kw, keys[i], vals[i]);
+    Env* env = (Env*)calloc(1, sizeof(Env));
+    env->rng = 3;
+    puf_init(env, &kw);
+    env->agents[0].observations = obs;
+    env->agents[0].actions = act;
+    env->agents[0].rewards = rew;
+    env->agents[0].terminals = term;
+    puf_reset(env);
+    return env;
+}
+
+// Vertical acceleration from rest over 0.1 s with action a0 (zero rates).
+static float climb_accel(const char** keys, const float* vals, int n, float a0) {
+    float obs[OBS_SIZE], act[4], rew, term;
+    Env* env = make_env(keys, vals, n, obs, act, &rew, &term);
+    Drone* d = &env->drones[0];
+    d->state.vel = (Vec3){0, 0, 0};
+    d->state.omega = (Vec3){0, 0, 0};
+    d->state.quat = (Quat){1, 0, 0, 0};
+    float hover = rpm_hover(&d->params);
+    for (int k = 0; k < 4; k++) d->state.rpms[k] = hover;
+    physics_set_drone((Physics*)env->physics, 0, &d->params, &d->state);
+    float v0 = 0.0f;
+    int steps = 10;
+    for (int t = 0; t < steps; t++) {
+        act[0] = a0; act[1] = act[2] = act[3] = 0.0f;
+        puf_step(env);
+    }
+    float a = (env->drones[0].state.vel.z - v0) / (steps * ACTION_DT);
+    puf_close(env);
+    free(env);
+    return a;
+}
+
+static void dr_checks(void) {
+    // Thrust cap: action +1 = 2 g collective -> 1 g net upward, the uncapped whoop ~2.8 g.
+    // Motor lag (30 ms) and drag cut both by the same factor over the first 0.1 s.
+    const char* kc[] = {"ctbr_max_thrust"};
+    float vc[] = {2.0f};
+    float a_cap = climb_accel(kc, vc, 1, 1.0f);
+    float a_free = climb_accel(NULL, NULL, 0, 1.0f);
+    printf("full thrust climb: capped at 2 g -> %.1f m/s^2, uncapped -> %.1f m/s^2\n", a_cap, a_free);
+    float ratio = (a_free / 9.81f) / (a_cap / 9.81f);   // expect (3.8 - 1) / (2 - 1) = 2.8
+    printf("  uncapped/capped net accel ratio %.2f (expected ~2.8)\n", ratio);
+    CHECK(a_cap > 5.0f && a_cap < 10.5f, "capped climb accel %.2f", a_cap);
+    CHECK(ratio > 2.5f && ratio < 3.1f, "uncapped/capped accel ratio %.2f", ratio);
+
+    // Constant external force: hover action plus up to 0.5 g of extra force.
+    const char* kf[] = {"ext_force_dr"};
+    float vf_[] = {0.5f};
+    float a_f = climb_accel(kf, vf_, 1, 0.0f);
+    float a_0 = climb_accel(NULL, NULL, 0, 0.0f);
+    printf("hover action: with external force %.2f m/s^2, without %.2f m/s^2\n", a_f, a_0);
+    CHECK(fabsf(a_0) < 0.5f, "hover action drifts %.2f m/s^2", a_0);
+    CHECK(fabsf(a_f - a_0) > 0.05f && fabsf(a_f) < 0.5f * 9.81f + 0.5f, "external force accel %.2f", a_f);
+
+    // Battery-sag drift: k_thrust follows k0 * (1 + rate * episode_length).
+    float obs[OBS_SIZE], act[4], rew, term;
+    const char* kd_[] = {"thrust_drift"};
+    float vd[] = {0.3f};
+    Env* env = make_env(kd_, vd, 1, obs, act, &rew, &term);
+    for (int t = 0; t < 100; t++) {
+        act[0] = act[1] = act[2] = act[3] = 0.0f;
+        puf_step(env);
+    }
+    float k_now = ((Physics*)env->physics)->params[0].k_thrust[0];
+    float k_expect = env->k_thrust0[0] * (1.0f + env->thrust_drift_rate[0] * 99.0f);
+    printf("thrust drift: k_thrust %.4g, expected %.4g (rate %.2e per step)\n", k_now, k_expect,
+           env->thrust_drift_rate[0]);
+    CHECK(fabsf(k_now - k_expect) < 1e-3f * k_expect && env->thrust_drift_rate[0] != 0.0f,
+          "thrust drift k %.4g vs %.4g", k_now, k_expect);
+    // The rate must stay within [-drift, 0.3 drift] over the episode horizon (2000 steps),
+    // and k_thrust must actually have moved away from its start value.
+    float per_episode = env->thrust_drift_rate[0] * 2000.0f;
+    CHECK(per_episode >= -0.3f - 1e-6f && per_episode <= 0.09f + 1e-6f,
+          "drift per episode %.3f outside [-0.3, 0.09]", per_episode);
+    CHECK(fabsf(k_now / env->k_thrust0[0] - 1.0f) > 1e-5f, "k_thrust did not change");
+    puf_close(env);
+    free(env);
+
+    // Observation freezes: a dropout starts with probability 0.3 per step and lasts 1-4
+    // steps; the policy sees the same observation during it and new values in between.
+    const char* kz[] = {"obs_freeze_prob", "obs_freeze_max"};
+    float vz[] = {0.3f, 4.0f};
+    env = make_env(kz, vz, 2, obs, act, &rew, &term);
+    float prev[OBS_SIZE];
+    memcpy(prev, obs, sizeof(prev));
+    int same = 0, changed = 0;
+    for (int t = 0; t < 200; t++) {
+        act[0] = 0.2f * sinf(0.1f * t); act[1] = act[2] = act[3] = 0.0f;
+        puf_step(env);
+        if (term != 0.0f) break;
+        if (memcmp(prev, obs, sizeof(prev)) == 0) same++; else changed++;
+        memcpy(prev, obs, sizeof(prev));
+    }
+    printf("obs freeze: %d frozen steps, %d updates\n", same, changed);
+    CHECK(same > 50 && changed > 20, "freeze counts same=%d changed=%d", same, changed);
+    puf_close(env);
+    free(env);
+}
+
 int main(void) {
+    dr_checks();
     for (int axis = 0; axis < 3; axis++) step_response(PROFILE_WHOOP75, axis, 90.0f, 0.10f);
     for (int axis = 0; axis < 3; axis++) step_response(PROFILE_CRAZYFLIE, axis, 300.0f, 0.10f);
 
