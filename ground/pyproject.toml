@@ -1,0 +1,21 @@
+[project]
+name = "ground"
+version = "0.1.0"
+description = "Ground station for the PufferLib drone sim-to-real project: camera tracking, policy, ExpressLRS/CRSF output"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "opencv-python>=4.9",
+    "pyserial>=3.5",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

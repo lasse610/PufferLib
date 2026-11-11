@@ -1,0 +1,105 @@
+# Ground station configuration. Paths are relative to this file.
+# Values marked MEASURE are placeholders until the hardware is characterised.
+
+[policy]
+# For flight this must be a CTBR (action_mode=1), whoop-profile (drone_profile=1) checkpoint
+# from a default (bf16) build. Float32 (--float) checkpoints are not supported.
+# Bedroom policy R6 (ocean/drone/HOME_FLIGHT.md): room task, whoop profile, CTBR, trained
+# with 10-50 ms delay, noise and dr 0.1; 0% crashes, 50% of time within 10 cm in sim.
+checkpoint = "../checkpoints/drone/1794434823542/0000000249561088.bin"
+obs_size = 23
+num_actions = 4
+hidden = 64
+layers = 2
+
+[sim]
+# Must match the training config (dronelib.h DRONE_PROFILES, config/drone.ini).
+max_vel = 20.0      # whoop profile
+max_omega = 35.0    # whoop profile
+
+[target]
+# Hover target, world frame (m), z up, floor z = 0. The policy trained on targets at least
+# 0.5 m from walls, floor and ceiling (z 0.5-2.0 m); run.py warns otherwise.
+position = [1.5, 1.75, 1.0]
+
+[flight]
+handover_z = 0.25       # m, scripted take-off hands over above this (sim spawn 0.15-0.5)
+takeoff_thrust = 0.10   # CTBR a[0] at the end of the ramp (0 = hover)
+takeoff_ramp_s = 0.8
+takeoff_timeout_s = 3.0
+land_thrust = -0.12     # CTBR a[0] while descending (key l)
+land_cut_z = 0.08       # m, disarm below this
+land_timeout_s = 4.0
+
+[mapping]
+sim_max_rate = 10.0     # drone.ini max_rate (rad/s at action +-1)
+sim_twr = 3.80          # whoop profile: 4 * k_thrust * max_rpm^2 / (m g)
+bf_rate_dps = 570.0     # Betaflight: ACTUAL rates, center = max = 570, expo 0
+hover_throttle = 0.30   # MEASURE: throttle stick fraction (0..1) that hovers
+gamma = 2.0             # MEASURE: thrust ~ throttle^gamma (thrust stand)
+throttle_min = 0.0
+throttle_max = 0.85     # keep some margin while testing
+ch_roll = 0             # Betaflight channel map AETR1234
+ch_pitch = 1
+ch_throttle = 2
+ch_yaw = 3
+ch_arm = 4              # AUX1
+arm_on_us = 2000.0
+arm_off_us = 1000.0
+# Sim body rate (FLU) -> Betaflight stick. See mapping.py and the README bench test.
+roll = { source = 0, sign = 1.0 }
+pitch = { source = 1, sign = 1.0 }
+yaw = { source = 2, sign = -1.0 }
+
+[safety]
+box_min = [0.3, 0.3, -0.1]
+box_max = [2.7, 3.2, 2.0]
+tracking_timeout_s = 0.1
+arm_hold_s = 0.5
+
+[crsf]
+port = "/dev/ttyUSB0"
+baud = 400000           # EdgeTX/handset default for ELRS TX modules (420000 is the RX->FC rate)
+address = 0xC8          # EdgeTX sends 0xEE (transmitter address); try it if frames are ignored
+
+[cameras]
+calibration = "calib/cameras.json"
+devices = ["/dev/video0", "/dev/video2", "/dev/video4"]
+width = 320
+height = 240
+fps = 187
+exposure = 20           # V4L2 exposure units; short, so only the LEDs are bright
+gain = 0
+
+[detect]
+threshold = 200
+min_area = 1
+max_area = 400
+max_blobs = 16
+
+[tracker]
+max_skew_s = 0.006
+epi_thresh_px = 2.5
+reproj_thresh_px = 2.5
+max_pose_rms_m = 0.006
+max_points = 6
+prior_weight = 0.02
+gate_deg = 15.0
+gate_m = 0.05
+
+[filter]
+alpha_pos = 0.3
+beta_pos = 0.05
+alpha_rot = 0.3
+beta_rot = 0.05
+max_gap_s = 0.1
+
+[leds]
+# Body frame FLU (x nose, y left, z up), metres, origin = flight controller centre.
+# Measure on the real drone. Keep pair-distance differences >= 8 mm (run.py warns).
+layout = [
+    [0.003, 0.032, 0.007],
+    [-0.032, -0.034, 0.005],
+    [0.029, -0.016, 0.005],
+    [0.031, 0.025, 0.017],
+]
