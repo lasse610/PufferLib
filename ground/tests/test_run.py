@@ -240,3 +240,111 @@ def test_hover_adaptation_settles_on_mean_thrust(station):
     station.policy.step = lambda obs: (np.array([0.2, 0.0, 0.0, 0.0]), None)
     _, t = run_ticks(station, t, 300)
     assert m.hover_throttle > h0 * 1.02
+
+
+def test_shutdown_disarms_first_even_if_logging_fails(monkeypatch):
+    """After a terminal hangup every print raises OSError; the safety log prints. Disarm
+    frames must go out before anything that logs, and further signals are ignored."""
+    import signal
+    import run
+
+    class Link:
+        def __init__(self):
+            self.sent = []
+
+        def send_us(self, ch):
+            self.sent.append(list(ch))
+
+    class Safety:
+        def kill(self, reason):
+            raise OSError(5, "Input/output error")
+
+    class GS:
+        link = Link()
+        safety = Safety()
+
+        def send_disarm(self):
+            self.link.send_us([1500, 1500, 1000, 1500, 1000, 1000, 1500, 1500])
+
+    saved = {s: signal.getsignal(s) for s in run.SHUTDOWN_SIGNALS + (signal.SIGINT,)}
+    monkeypatch.setattr("builtins.print", lambda *a, **k: (_ for _ in ()).throw(OSError(5, "EIO")))
+    try:
+        gs = GS()
+        run.shutdown(gs, "signal SIGHUP")           # must not raise
+        assert gs.link.sent and gs.link.sent[-1][4] == 1000
+        assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+    finally:
+        for s, h in saved.items():
+            signal.signal(s, h)
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "openpty"), reason="needs ptys")
+def test_closed_terminal_sends_disarm(tmp_path):
+    """End to end: run.py on a pseudo-terminal, its radio port another pty that this test
+    reads. Arm, then close the terminal (a real hangup: SIGHUP, and every tty write fails).
+    Disarm frames must reach the radio port. Before the fix none did."""
+    import os
+    import pty
+    import re
+    import select
+    import sys
+    import time
+    import tty
+
+    rm, rs = os.openpty()
+    tty.setraw(rm)
+    cfg = (GROUND / "ground.toml").read_text()
+    cfg = cfg.replace('checkpoint = "../', f'checkpoint = "{GROUND.parent}/')
+    cfg = re.sub(r"^port = .*$", f'port = "{os.ttyname(rs)}"', cfg, flags=re.M)
+    cfg = re.sub(r"^baud = \d+", "baud = 115200", cfg, flags=re.M)   # ptys: standard rates
+    (tmp_path / "g.toml").write_text(cfg)
+
+    buf = bytearray()
+
+    def read_radio(t):
+        end = time.time() + t
+        while time.time() < end:
+            if select.select([rm], [], [], 0.05)[0]:
+                buf.extend(os.read(rm, 65536))
+
+    def frames(b):
+        out, i = [], 0
+        while i + 26 <= len(b):
+            if b[i] in (0xC8, 0xEE) and b[i + 1] == 24 and b[i + 2] == 0x16:
+                p = int.from_bytes(bytes(b[i + 3:i + 25]), "little")
+                out.append([(p >> (11 * k)) & 0x7FF for k in range(16)])
+                i += 26
+            else:
+                i += 1
+        return out
+
+    pid, kfd = pty.fork()
+    if pid == 0:
+        os.chdir(GROUND)
+        os.execv(sys.executable, [sys.executable, "run.py", "--synthetic", "--config", str(tmp_path / "g.toml")])
+    try:
+        for _ in range(300):                           # up to 30 s for start-up
+            read_radio(0.1)
+            if select.select([kfd], [], [], 0)[0]:
+                os.read(kfd, 65536)
+            if len(frames(buf)) > 20:
+                break
+        os.write(kfd, b"a")
+        for _ in range(100):                           # until armed frames appear
+            read_radio(0.05)
+            if select.select([kfd], [], [], 0)[0]:
+                os.read(kfd, 65536)
+            if any(f[4] > 1500 for f in frames(buf)[-5:]):
+                break
+        assert frames(buf)[-1][4] > 1500, "never armed"
+        mark = len(buf)
+        os.close(kfd)                                  # hang up the terminal
+        read_radio(2.0)
+    finally:
+        try:
+            os.kill(pid, 9)
+        except ProcessLookupError:
+            pass
+        os.waitpid(pid, 0)
+    after = frames(buf[mark:])
+    assert len(after) >= 20 and all(f[4] < 1500 and f[2] < 300 for f in after[-20:])

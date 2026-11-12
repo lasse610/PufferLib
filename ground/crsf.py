@@ -81,6 +81,12 @@ class CrsfLink:
         if not dry_run:
             import serial  # pyserial; imported lazily so dry runs need no port
             self.serial = serial.Serial(port, baudrate=baud, timeout=0, write_timeout=0.01)
+            # pyserial asserts RTS on open; an LED left on RTS (tools/stamp_offset.py) would
+            # then shine in flight as a stray blob. Not every device has modem lines.
+            try:
+                self.serial.rts = False
+            except OSError:
+                pass
 
     def send_us(self, channels_us):
         frame = channels_us_to_frame(channels_us, self.address)

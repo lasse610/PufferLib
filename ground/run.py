@@ -334,6 +334,37 @@ class GroundStation:
             self.csv_file.close()
 
 
+# Signals that end the program through shutdown() instead of killing or suspending it.
+SHUTDOWN_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGTSTP, signal.SIGQUIT)
+
+
+def _quiet_print(msg):
+    try:
+        print(msg, file=sys.stderr)
+    except OSError:          # terminal gone (hangup): nowhere to report
+        pass
+
+
+def shutdown(gs, reason):
+    """Disarm FIRST, then bookkeeping. Further signals are ignored (a second Ctrl-C, or the
+    SIGHUP/SIGCONT that follow a closed terminal, must not cut the disarm short), and a dead
+    terminal cannot stop it: after a hangup every print raises OSError, and the safety
+    log prints."""
+    for sig in SHUTDOWN_SIGNALS + (signal.SIGINT,):
+        try:
+            signal.signal(sig, signal.SIG_IGN)
+        except (ValueError, OSError):     # not the main thread
+            pass
+    try:
+        gs.send_disarm()
+    except Exception as e:                # e.g. the USB-UART was unplugged
+        _quiet_print(f"disarm could not be sent: {e!r}")
+    try:
+        gs.safety.kill(reason)
+    except Exception:
+        pass
+
+
 class Keyboard:
     """Non-blocking single-key input from the terminal (cbreak mode)."""
 
@@ -404,7 +435,7 @@ def main():
     def on_signal(signum, frame):
         raise SystemExit(f"signal {signal.Signals(signum).name}")
 
-    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGTSTP, signal.SIGQUIT):
+    for sig in SHUTDOWN_SIGNALS:
         signal.signal(sig, on_signal)
 
     period = 1.0 / RATE_HZ
@@ -427,15 +458,10 @@ def main():
                     print(f"WARNING: loop {-delay * 1000:.0f} ms behind")
                     next_tick = time.monotonic()
     except BaseException as e:  # including KeyboardInterrupt and signals: disarm, then report
-        gs.safety.kill(f"exception: {e!r}")
-        try:
-            gs.send_disarm()
-        except Exception as e2:   # e.g. the USB-UART was unplugged; still re-raise the cause
-            print(f"disarm could not be sent: {e2!r}", file=sys.stderr)
+        shutdown(gs, f"exception: {e!r}")
         raise
     else:
-        gs.safety.kill("quit")
-        gs.send_disarm()
+        shutdown(gs, "quit")
     finally:
         gs.close()
         source.close()
