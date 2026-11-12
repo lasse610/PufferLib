@@ -18,6 +18,10 @@ typedef struct {
     CtbrConfig cfg;        // nominal constants: what the flight controller "knows"
     Params params;         // the actual (randomized) airframe
     float k_thrust_true;   // params.k_thrust before battery sag
+    // Betaflight I-term relax (iterm_relax = RP, type SETPOINT): roll/pitch I-term growth is
+    // scaled by max(0, 1 - |setpoint - lowpass(setpoint)| / 40 deg/s).
+    float relax_alpha;     // per-step first-order low-pass coefficient (0 = relax off)
+    float sp_lpf[2];       // low-passed roll/pitch setpoints, rad/s
 } Plant;
 
 static void plant_push_params(Plant* p) {
@@ -25,7 +29,10 @@ static void plant_push_params(Plant* p) {
     for (int l = 0; l < DRONE_LANES; l++) physics_set_drone(&p->ph, l, &p->params, &st);
 }
 
-Plant* plant_new(int profile, float dr, unsigned int seed, float max_rate, float kp, float kd) {
+// ki: rate-loop I gain (1/s^2; 0 = P+D only, like the training default), i_limit its clamp
+// (rad), relax_hz the iterm_relax_cutoff (0 = no relax).
+Plant* plant_new(int profile, float dr, unsigned int seed, float max_rate, float kp, float kd,
+                 float ki, float i_limit, float relax_hz) {
     Plant* p = (Plant*)calloc(1, sizeof(Plant));
     const DroneProfile* prof = &DRONE_PROFILES[profile];
     Target tgt = {0};
@@ -40,7 +47,8 @@ Plant* plant_new(int profile, float dr, unsigned int seed, float max_rate, float
     // No thrust cap and an exact thrust curve: the real drone can use all of its motors;
     // the ground station's throttle mapping decides how much it asks for.
     p->cfg = (CtbrConfig){prof->mass, prof->ixx, prof->iyy, prof->izz, prof->arm_len,
-        prof->k_thrust, prof->k_drag, prof->max_rpm, max_rate, kp, 0.0f, kd, 1.0f, 0.05f, 0.0f, 1.0f};
+        prof->k_thrust, prof->k_drag, prof->max_rpm, max_rate, kp, ki, kd, i_limit, 0.05f, 0.0f, 1.0f};
+    p->relax_alpha = relax_hz > 0.0f ? 1.0f - expf(-2.0f * (float)M_PI * relax_hz * DT) : 0.0f;
     return p;
 }
 
@@ -70,6 +78,12 @@ void plant_set_state(Plant* p, const float s[17]) {
 }
 
 // Battery sag / thrust error: actual thrust = scale * nominal for the same motor command.
+// Zero the rate-loop integrators (Betaflight holds the I-term at zero until airmode
+// activates, i.e. until the throttle first passes airmode_start_throttle_percent).
+void plant_reset_iterm(Plant* p) {
+    for (int l = 0; l < DRONE_LANES; l++) p->ctrl->ix[l] = p->ctrl->iy[l] = p->ctrl->iz[l] = 0.0f;
+}
+
 void plant_set_thrust_scale(Plant* p, float scale) {
     p->params.k_thrust = p->k_thrust_true * scale;
     plant_push_params(p);
@@ -84,13 +98,28 @@ void plant_step(Plant* p, const float a_in[4], int armed) {
     memcpy(a, a_in, sizeof(a));
     clamp4(a, -1.0f, 1.0f);
     vf target_rpms[4];
+    float relax[2] = {1.0f, 1.0f};
+    if (p->relax_alpha > 0.0f) {
+        const float threshold = 40.0f * (float)M_PI / 180.0f;   // ITERM_RELAX_SETPOINT_THRESHOLD
+        for (int k = 0; k < 2; k++) {
+            float sp = a[1 + k] * p->cfg.max_rate;
+            p->sp_lpf[k] += p->relax_alpha * (sp - p->sp_lpf[k]);
+            float f = 1.0f - fabsf(sp - p->sp_lpf[k]) / threshold;
+            relax[k] = f > 0.0f ? f : 0.0f;
+        }
+    }
     for (int l = 0; l < DRONE_LANES; l++) {
         float rpm[4] = {0, 0, 0, 0};
         float ix = c->ix[l], iy = c->iy[l], iz = c->iz[l];
         float pwx = c->pwx[l], pwy = c->pwy[l], pwz = c->pwz[l];
         if (armed) {
+            float ix0 = ix, iy0 = iy;
             ctbr_motor_rpms(&p->cfg, a, s->omega.x[l], s->omega.y[l], s->omega.z[l],
                 &ix, &iy, &iz, &pwx, &pwy, &pwz, rpm);
+            // Relax scales this step's integrator growth (the torque above already used the
+            // unscaled increment: one 2 ms step, negligible).
+            ix = ix0 + relax[0] * (ix - ix0);
+            iy = iy0 + relax[1] * (iy - iy0);
         } else {
             ix = iy = iz = 0.0f;
             pwx = s->omega.x[l]; pwy = s->omega.y[l]; pwz = s->omega.z[l];

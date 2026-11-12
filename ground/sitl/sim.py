@@ -54,7 +54,8 @@ def _load_lib():
     so = ctypes.CDLL(str(lib))
     f, i, u, p = ctypes.c_float, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p
     fp = ctypes.POINTER(ctypes.c_float)
-    so.plant_new.argtypes, so.plant_new.restype = [i, f, u, f, f, f], p
+    so.plant_new.argtypes, so.plant_new.restype = [i, f, u, f, f, f, f, f, f], p
+    so.plant_reset_iterm.argtypes = [p]
     so.plant_free.argtypes = [p]
     so.plant_get_state.argtypes = [p, fp]
     so.plant_set_state.argtypes = [p, fp]
@@ -71,11 +72,11 @@ _LIB = None
 class Plant:
     """One drone: training physics + CTBR rate loop. State: pos vel quat(wxyz) omega rpm."""
 
-    def __init__(self, profile, dr, seed, max_rate, kp, kd):
+    def __init__(self, profile, dr, seed, max_rate, kp, kd, ki=0.0, i_limit=0.3, relax_hz=0.0):
         global _LIB
         _LIB = _LIB or _load_lib()
         self.lib = _LIB
-        self.h = self.lib.plant_new(profile, dr, seed, max_rate, kp, kd)
+        self.h = self.lib.plant_new(profile, dr, seed, max_rate, kp, kd, ki, i_limit, relax_hz)
         self.dt = float(self.lib.plant_dt())
         self.twr = float(self.lib.plant_nominal_twr(self.h))   # physical, uncapped
         self._buf = (ctypes.c_float * 17)()
@@ -89,6 +90,9 @@ class Plant:
         for k in range(17):
             self._buf[k] = float(s[k])
         self.lib.plant_set_state(self.h, self._buf)
+
+    def reset_iterm(self):
+        self.lib.plant_reset_iterm(self.h)
 
     def set_thrust_scale(self, scale):
         self.lib.plant_set_thrust_scale(self.h, float(scale))
@@ -115,6 +119,12 @@ class Reality:
     # Betaflight rate loop actually on the drone (scales the plant's CTBR gains)
     kp_scale: float = 1.0
     kd_scale: float = 1.0
+    # Betaflight's rate I-term, as I-gain / P-gain (1/s). Betaflight scales P by 0.032 and I
+    # by 0.244 per second, so its 45/80 roll defaults are ~13.5/s; whoop tunes ~7-12/s.
+    # 0 = no I-term (what the policies trained with). iterm_relax (RP, setpoint) at relax_hz.
+    ki_ratio: float = 0.0
+    relax_hz: float = 15.0
+    airmode_start: float = 0.25      # I-term held at zero until the throttle first passes this
     rate_scale: float = 1.0          # actual deg/s per stick vs the configured linear rates
     rc_smoothing_tau: float = 0.010  # s, first-order setpoint smoothing in the FC
     # thrust: thrust/(m g) = sag * (u / hover_true) ** gamma_true, hover_true = cfg * (1 + err)
@@ -161,6 +171,8 @@ class Reality:
             cam_extra_latency_s=r.uniform(0.002, 0.006), noise_px=r.uniform(0.05, 0.3),
             dropout=r.uniform(0.0, 0.05), calib_pos_mm=r.uniform(0.0, 3.0),
             calib_rot_deg=r.uniform(0.0, 0.2), led_err_mm=r.uniform(0.0, 1.5),
+            # Drawn last so every earlier field keeps its value for a given seed.
+            ki_ratio=r.uniform(6.0, 14.0),
         )
 
 
@@ -286,7 +298,9 @@ def run(reality=None, scenario=None, config=None, checkpoint=None, sim_twr=None,
     # Rate gains for the plant's rate loop: the training defaults (drone.h) times the
     # reality scale. Whoop profile: kp 60, kd 1.0.
     kp, kd = {0: (16.0, 1.0), 1: (60.0, 1.0)}[re.profile]
-    plant = Plant(re.profile, re.dr, re.seed + 1, max_rate, kp * re.kp_scale, kd * re.kd_scale)
+    plant = Plant(re.profile, re.dr, re.seed + 1, max_rate, kp * re.kp_scale, kd * re.kd_scale,
+                  ki=re.ki_ratio * kp * re.kp_scale, relax_hz=re.relax_hz)
+    airmode_on = False
     dt, plant_twr = plant.dt, plant.twr
     yaw = rng.uniform(-np.pi, np.pi)
     start = np.zeros(17)
@@ -402,6 +416,11 @@ def run(reality=None, scenario=None, config=None, checkpoint=None, sim_twr=None,
             sm = sm + a_s * (raw - sm)
         if not armed:
             sm[:] = [0.0, 0.0, 0.0, 0.0]
+            airmode_on = False
+        elif sm[3] > re.airmode_start:
+            airmode_on = True
+        if not airmode_on:
+            plant.reset_iterm()
         u = max(sm[3], 0.0)
         frac = min(t / sc.duration_s, 1.0)
         sag = re.sag_start + frac * (re.sag_end - re.sag_start)
