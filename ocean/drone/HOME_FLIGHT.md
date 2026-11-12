@@ -1,84 +1,85 @@
 # Home Flight: Status
 
-One page. Goal: fly a real 75 mm brushless tiny whoop at home with a policy trained here.
-Policy on a PC sends collective thrust + body rates over ExpressLRS to Betaflight; position
-comes from home-built multi-camera tracking. No external mocap lab.
+Goal: fly a real 65 mm brushless tiny whoop in a bedroom with a policy trained here. The
+policy runs on a ground-station laptop and sends collective thrust + body rates (CTBR) over
+ExpressLRS to Betaflight; position comes from home-built IR-LED camera tracking.
 
-## Current state (2026-11-11)
+## Where things stand (2026-11-12)
 
-Sim additions to upstream `ocean/drone` (all default off, so upstream behaviour is
-bit-identical, checked against a saved checkpoint):
+- **Sim** (`ocean/drone`, all opt-in, defaults bit-identical to upstream): whoop profile
+  (estimated constants), CTBR rate loop, sensing delays and noise, bedroom task
+  (`task_room.h`), heavy domain randomization incl. a 2 g thrust cap.
+- **Policy in use: M1** (`scripts/drone_ctbr_matrix.sh M1`): bedroom task, 2 g cap, moderate
+  randomization, 250M steps. `ground/ground.toml` points at it with `sim_twr = 2.0`.
+- **Ground station** (`ground/`): tracking, policy, CRSF link, safety, scripted take-off and
+  landing, blind hold on tracking loss, soft/hard safety box, online hover-throttle
+  calibration. 46 hardware-free tests. Untested on hardware.
+- **SITL** (`ground/sitl`): the real ground station flying the training physics, with
+  simulated cameras (frame timing, noise, calibration error), ELRS link (packet rate, AUX
+  round-robin) and a virtual Betaflight (true throttle curve, battery sag, ANGLE mode with
+  trim). `uv run python ground/tools/sitl_eval.py --n 128` sweeps random hardware setups.
 
-| Key | What |
+**SITL result, fresh setups (seeds 6000-6127): 4.7% crashes, 94.5% clean landings, policy
+within 10 cm of its target 51% of the time (mean error 15 cm).** The other 128-setup set
+run with the final code (seeds 4000-4127) gave 3 crashes (2.3%) and 119 clean landings.
+
+## Hardware conclusions from SITL
+
+| Choice | Result |
 |---|---|
-| `drone_profile=1` | Whoop constants. **Estimates**: 30 g, 75 mm, TWR ~3.8, 30 ms motors. Replace with measurements. |
-| `action_mode=1` | Collective thrust + body rates via a 500 Hz rate loop (P + D on measurement, gyro feedforward, airmode desaturation) using nominal constants. |
-| `obs_latency_*`, `act_latency_*` | Delays in 10 ms steps, sampled per episode. Exact (tested). |
-| `obs_noise_*` | Position / velocity / attitude / gyro noise. |
+| LED spread 1.6x a bare whoop (~14 cm span, e.g. carbon-rod cross) | crashes 10 -> 3 of 32; the bare pattern is a few pixels wide at 3 m and cross-camera matching makes ghost points |
+| 4th camera | small extra gain (3 -> 1 of 32 with 1.6x LEDs) |
+| 320x240 @ 187 fps, not 640x480 @ 60 | unsynced cameras at 60 fps rarely give frame pairs within 6 ms: tracking ~40-50% of ticks |
+| PS3 Eye centroid noise | the deciding unknown: tracking on the floor is fine at 0.2 px, ~50% at 0.35 px |
 
-Rate loop step response (`tests/drone_realism_test.c`): whoop 60 ms to 90%, 3% overshoot.
-Crazyflie 240 ms (its upstream motor time constant is 0.15 s).
+## Measure first when the hardware arrives
 
-## Results: hover + race, upstream hyperparameters, RTX 3080
+1. Centroid noise of an LED blob (`ground/tools/led_view.py`) and the camera timestamp
+   offset (`[cameras] stamp_offset_s`, LED blink test).
+2. Mass, thrust curve (`hover_throttle`, `gamma`), motor time constant, inertia; put them in
+   `DRONE_PROFILES[PROFILE_WHOOP75]` and `ground.toml`, retrain M1.
+3. End-to-end delay; set the training delay range to cover it with margin (the policy
+   degrades past ~50 ms total, sim stress test).
+4. Betaflight `get angle_limit` -> `[mapping] bf_angle_limit_deg`; bench tests A-C (README).
 
-| Run | Airframe | Actions | Realism | Steps | Hover perf (dist) | Race completed |
-|---|---|---|---|---|---|---|
-| E0 | Crazyflie | motor | none | 89M | 0.72 (1.7 cm) | 99.3% |
-| E1 | Crazyflie | CTBR | none | 89M | 0.81 (1.5 cm) | 100% |
-| E2 | whoop | motor | none | 89M | 0.65 (1.8 cm) | 100% |
-| E3 | whoop | CTBR | none | 89M | 0.49 (10.6 cm) | 100% |
-| E4 | whoop | CTBR | yes | 89M | 0.41 (9.9 cm) | 100% |
-| E4long | whoop | CTBR | yes | 400M | 0.76 (2.5 cm) | 100% |
+## What SITL taught (each fixed and kept)
 
-Realism = obs delay 10-30 ms, action delay 10-20 ms, noise (5 mm, 0.05 m/s, 0.02 rad,
-0.1 rad/s), dr 0.1. E4long under stress (race, CPU eval): delays beyond training
-(50 + 30 ms) 0.81; dr 0.2: 0.96; 4x position/velocity noise: 0.996.
+- Tracker gate must predict from raw measurements, not the lagging filter.
+- Never cut motors on a short tracking dropout or a box exit mid-air: ANGLE-mode blind hold,
+  scripted landing; hard box only 0.15 m beyond the soft one.
+- Scripted take-off/landing need vertical-speed control (P+I) and ANGLE mode with a position
+  hold; zero-rate ACRO drifts into walls.
+- Hover-throttle calibration online (stick-space averaging, 3 s): crashes 6 -> 2 of 128.
+  A theoretically unbiased thrust-space version flew worse (10 vs 3); kept stick-space.
+- Land via a policy approach to 0.7 m: 0.5 m is the edge of the trained targets and bounced.
 
-Reproduce: `aalto push <host>` then `aalto job start <host> m 'bash scripts/drone_ctbr_matrix.sh E0 E1 E2 E3 E4 E4long'`.
+## Training notes
 
-## Bedroom task (`room_frac=1`, task_room.h)
+- PPO collapse (KL blow-up after the action log-std shrinks) in every long run with
+  `ent_coef = 1.3e-4`; `ent_coef = 0.002` removes it (500M steps stable), 0.005 never learns.
+- Heavy randomization (H1, S2) trades precision for no measurable robustness gain over M1
+  in SITL; S2's 0-crash result on its selection seeds did not hold on fresh seeds.
+- Choose checkpoints on SITL, select on one seed set and confirm on a fresh one.
 
-3 x 3.5 x 2.5 m room, floor/walls/ceiling = crash (5 cm drone radius). Episodes start at
-handover height 15-50 cm with up to 10 deg tilt and some drift (take-off itself is a
-scripted throttle ramp on the ground station). Hold a waypoint 2 s, then a new one up to
-1 m away, 0.5 m from walls; 20 s episodes. perf = time within 10 cm, 0 if crashed.
+| Run | Config | SITL |
+|---|---|---|
+| R6 | bedroom, light realism, uncapped | 7/32 crashed, 17% within 10 cm (early ground code, small LEDs) |
+| M1 | same comparison | 10/32 crashed, 45% within 10 cm |
+| **M1** | final ground code, 1.6x LEDs | 3-6/128 crashed, ~50% within 10 cm |
+| S2@262M | heavy DR, ent 0.002 | 0/64 on its selection seeds, 4/64 on fresh seeds; ~40% |
 
-| Run | Realism | Steps | Crash | Within 10 cm | Note |
-|---|---|---|---|---|---|
-| R0 | no | 400M | 0% | 47% | |
-| R1 | yes | 400M | 0% at 150-250M | 9% at 262M | then PPO blew up at ~275M (kl 587) |
-| **R6** | **yes** | **250M** | **0%** | **50%** | **current policy** |
-| R7 | yes, lr/2 | 400M | 100% | 0% | blew up at ~240M |
-| R8 | yes, wider delay, lr/2 | 400M | 0.4% | 33% | blew up at ~190M, recovered |
+## Open problems
 
-R6 checkpoint: `checkpoints/drone/1794434823542/0000000249561088.bin` (bf16). Stress (CPU
-eval, never crashes): worst training delay 30+20 ms 52%; 40+30 ms 39%; 50+30 ms 24%;
-dr 0.2 49%; 3x noise 47%. Delay is the stressor that matters; noise and dr barely do.
-
-Training recipe: `scripts/drone_ctbr_matrix.sh R6` (250M steps, cosine LR schedule ends
-before the blow-up seen in longer runs). The instability itself is not fixed: action
-log-std keeps shrinking and KL grows until one update breaks the policy. Halving the LR
-did not help. Keep schedules short and checkpoints frequent until it is.
-
-## Open questions
-
-- Hover precision with CTBR on the whoop needs ~4x the steps of motor mode. Fine at
-  400M (2 minutes); revisit if the real constants make it worse.
-- Gyro rate in the observation comes from the flight controller. Over ELRS telemetry it is
-  slow; the alternative is differentiating tracked attitude. Decide once the link is built.
-- The sim has no floor, ground effect, or prop wash. Matters for take-off and hover near
-  the ground.
-
-## Next
-
-1. Buy parts; measure mass, thrust curve (kitchen-scale thrust stand), motor time
-   constant, inertia (swing test). Put them in the whoop profile.
-2. Build tracking; measure position noise and end-to-end delay; set the realism keys.
-3. Retrain, then first hover with a kill switch.
+- Remaining SITL crashes: ceiling overshoots right after handover with large thrust
+  mismatch, and occasional tracking wrong-locks after long dropouts.
+- Body rate in the observation comes from differentiating tracked attitude (~0.5-1 rad/s
+  error); the FC gyro would be better if ELRS telemetry is fast enough.
+- The sim has no ground effect or prop wash; SITL's floor contact is crude.
 
 ## Gotchas
 
-- Float32 (`--float`) checkpoints do not load correctly in the CPU viewer (alignment).
-  Use the default bf16 build for anything you want to watch locally.
-- The Claude Code shell is zsh: `$VAR` holding several flags is passed as ONE argument.
-  Run flag loops under `bash -c`.
+- Float32 (`--float`) checkpoints load wrongly in the CPU viewer; use default bf16 builds.
+- The Claude Code shell is zsh: a `$VAR` holding several flags is ONE argument; use bash.
+- `scripts/drone_ctbr_matrix.sh` always rebuilds: a stale trainer ignores new env keys.
+- Multiprocessing sweeps: never wrap an already-patched function inside a job (patches nest
+  across jobs in a worker); patch via config instead.
