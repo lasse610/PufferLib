@@ -82,8 +82,20 @@ in `ground.toml`, not the walls, is its boundary, and the real walls stay >= 0.6
 - Exposure: with the visible-cut filter, turn exposure and gain down until only the LEDs show
   (`uv run python tools/led_view.py /dev/video0 --width 320 --height 240 --fps 187 --exposure 20`).
   The exposure units depend on the driver; `v4l2-ctl -d <dev> -l` lists the controls and ranges.
+  **Automatic gain must be off**: the ov534 driver's `gain_automatic` is on by default,
+  overrides the manual gain, and turns it up in a dark scene (noisier, bigger blobs that
+  merge). `[cameras] v4l2_controls` sets it with v4l2-ctl at start-up and warns if a control
+  does not read back; check the names with `v4l2-ctl -l` first.
+- Blob size: in `led_view.py`, the LED blobs should be ~2-3 px across. Bigger blobs (too
+  much exposure/gain) merge when two LEDs line up in a view.
+- Frame rate: `run.py` prints the measured fps and dropped-frame count per camera every 5 s.
 - Timestamps: the capture thread uses the V4L2 buffer timestamp (CLOCK_MONOTONIC) and falls
   back to the grab time if the driver gives something else; it prints a line if it falls back.
+- **Timestamp offset** (`[cameras] stamp_offset_s`, the delay from exposure to the frame's
+  stamp): wire an IR LED from the USB-UART adapter's 3.3 V pin through 330 Ohm to its RTS pin,
+  hold it in the middle of every camera's view, and run
+  `uv run python tools/stamp_offset.py --events 60`. It switches the LED at known times and
+  prints the offset per camera; put the value in `ground.toml`.
 
 First test with a laptop webcam and one LED: `uv run python tools/led_view.py 0`. Raise the
 threshold slider until only the LED is circled.

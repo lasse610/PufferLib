@@ -131,6 +131,23 @@ def test_filter_tracks_constant_motion():
     np.testing.assert_allclose(omega, w, atol=1e-3)
 
 
+def test_filter_rate_is_body_frame():
+    """Constant BODY rate from a tilted start: q(t) = q0 * exp(w t). From the identity the
+    body and world rates coincide, so only a non-identity start catches a frame mix-up
+    (the world-frame rate here is R(q) w, which differs from w)."""
+    from quat import quat_mul
+    f = PoseFilter()
+    q0 = quat_exp([0.6, -0.4, 1.2])
+    w = np.array([0.5, -1.0, 2.0])
+    for k in range(300):
+        t = 0.01 * k
+        f.update(t, np.zeros(3), quat_mul(q0, quat_exp(w * t)))
+    _, _, q, omega = f.predict(3.0)
+    np.testing.assert_allclose(omega, w, atol=1e-3)
+    world = quat_to_matrix(q) @ w
+    assert np.linalg.norm(world - w) > 0.5      # the test distinguishes the two frames
+
+
 @pytest.fixture(scope="module")
 def calibrated():
     rng = np.random.default_rng(0)
@@ -179,3 +196,21 @@ def test_layout_sees_takeoff_and_target(layout):
                 px, d = cam.project(p[None])
                 seen += bool(d[0] > 0 and 15 <= px[0, 0] < 305 and 15 <= px[0, 1] < 225)
             assert seen >= 2, (layout, seed, p)
+
+
+def test_stamp_offset_estimator_recovers_delay():
+    """tools/stamp_offset.py: frames exposed at random phase, stamped D after exposure."""
+    import stamp_offset
+    rng = np.random.default_rng(0)
+    period, D = 1 / 187, 0.0073
+    t_exp = rng.uniform(0, period) + np.arange(0, 30.0, period)   # exposure times
+    on = np.sort(rng.uniform(1, 29, 60))
+    on = on[np.r_[True, np.diff(on) > 0.3]]                        # events >= 0.3 s apart
+    lit = np.zeros(len(t_exp), bool)
+    for t0 in on:
+        lit |= (t_exp >= t0) & (t_exp < t0 + 0.15)
+    frames = list(zip(t_exp + D, lit))
+    est, delays = stamp_offset.estimate_offset(on, frames, period)
+    assert len(delays) == len(on)
+    assert abs(est - D) < 0.0006            # +-0.6 ms with ~40 events
+    assert delays.min() >= D - 1e-9 and delays.max() <= D + period + 1e-9

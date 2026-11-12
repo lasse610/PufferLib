@@ -115,9 +115,13 @@ height = 240
 fps = 187
 exposure = 20           # V4L2 exposure units; short, so only the LEDs are bright
 # Exposure -> timestamp delay subtracted from frame stamps (default 1/fps + 2 ms). MEASURE
-# with the LED blink test in the README; SITL shows this offset matters for fast motion.
+# with tools/stamp_offset.py (README); SITL shows this offset matters for fast motion.
 # stamp_offset_s = 0.0073
 gain = 0
+buffers = 2             # V4L2 buffers; 1 drops every other frame (see tracking/capture.py)
+# Set with v4l2-ctl after opening, in this order (names: `v4l2-ctl -d <dev> -l`). The ov534
+# driver's automatic gain overrides `gain` above until it is turned off.
+v4l2_controls = ["gain_automatic=0", "gain=0", "auto_exposure=1", "exposure=20"]
 
 [detect]
 threshold = 200

@@ -70,12 +70,28 @@ class CameraSource:
         det = DetectConfig(**cfg.get("detect", {}))
         self.streams = [CameraStream(dev, det, width=c["width"], height=c["height"], fps=c["fps"],
                                      exposure=c.get("exposure"), gain=c.get("gain"),
+                                     buffers=c.get("buffers", 2), controls=c.get("v4l2_controls"),
                                      stamp_offset_s=c.get("stamp_offset_s"))
                         for dev in c["devices"]]
+        self.fps = c["fps"]
+        self.next_report = None
         for s in self.streams:
             s.start()
 
+    def report(self, now):
+        """Every 5 s: measured frame rate and dropped frames per camera."""
+        if self.next_report is None:
+            self.next_report = now + 5.0
+        if now < self.next_report:
+            return
+        self.next_report = now + 5.0
+        parts = [f"{s.fps_measured:5.1f} fps {s.gaps:4d} gaps" for s in self.streams]
+        slow = any(s.fps_measured < 0.9 * self.fps for s in self.streams)
+        print(("WARNING: camera frame rate low (USB bandwidth? buffers?): " if slow else "cameras: ")
+              + " | ".join(parts))
+
     def frames(self, now):
+        self.report(now)
         out = []
         for s in self.streams:
             latest = s.get()
