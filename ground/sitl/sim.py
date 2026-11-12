@@ -28,8 +28,10 @@ from flight import ratio_to_a0
 from policy import Policy
 from quat import quat_exp, quat_mul, quat_to_matrix, rotation_angle_deg
 from run import GroundStation, load_config
+from sitl import render
 from tracking import synth
 from tracking.camera import Camera
+from tracking.detect import DetectConfig
 
 HERE = Path(__file__).resolve().parent
 GROUND = HERE.parent
@@ -149,7 +151,17 @@ class Reality:
     merge_px: float = 1.5
     calib_pos_mm: float = 0.0        # error of the calibrated camera centres
     calib_rot_deg: float = 0.0       # error of the calibrated camera orientations
+    calib_scale_err: float = 0.0     # common scale error of the calibration (scale stick)
     led_err_mm: float = 0.0          # true LED positions vs the configured layout
+    # Image-level camera model (sitl/render.py). Off: projected points + noise_px, merged
+    # below merge_px (the old model, optimistic: real blobs are 2-4 px and merge sooner).
+    render: bool = False
+    psf_sigma: float = 0.8           # px, blur of an LED spot
+    led_gain: float = 2.5            # LED brightness at 3 m on its axis, x full scale
+    led_half_angle_deg: float = 60.0 # LED axis = body up; brightness halves at this angle
+    bg_noise: float = 2.0            # grey levels
+    floor_reflect: float = 0.0       # floor reflection brightness (0 = matte floor)
+    readout_s: float = 0.0           # rolling shutter: top-to-bottom row time offset
 
     @classmethod
     def random(cls, seed, cam_mode=None):
@@ -169,10 +181,16 @@ class Reality:
             aux_slots=7, angle_trim_deg=r.uniform(0.0, 3.0), angle_limit_scale=r.uniform(0.9, 1.1),
             compute_s=r.uniform(0.002, 0.010), width=int(width), fps=float(fps),
             cam_extra_latency_s=r.uniform(0.002, 0.006), noise_px=r.uniform(0.05, 0.3),
-            dropout=r.uniform(0.0, 0.05), calib_pos_mm=r.uniform(0.0, 3.0),
-            calib_rot_deg=r.uniform(0.0, 0.2), led_err_mm=r.uniform(0.0, 1.5),
+            # Calibration error: 2x what the idealized synthetic calibration gives (that one
+            # keeps the true intrinsics and sees the wand from all cameras at once).
+            dropout=r.uniform(0.0, 0.05), calib_pos_mm=r.uniform(0.0, 6.0),
+            calib_rot_deg=r.uniform(0.0, 0.4), led_err_mm=r.uniform(0.0, 1.5),
             # Drawn last so every earlier field keeps its value for a given seed.
             ki_ratio=r.uniform(6.0, 14.0),
+            render=True, psf_sigma=r.uniform(0.6, 1.1), led_gain=r.uniform(1.5, 4.0),
+            led_half_angle_deg=r.uniform(50.0, 70.0), bg_noise=r.uniform(1.0, 4.0),
+            floor_reflect=float(r.uniform(0.05, 0.3) * (r.random() < 0.5)),
+            readout_s=r.uniform(0.0035, 0.005), calib_scale_err=r.normal(0.0, 0.003),
         )
 
 
@@ -190,6 +208,7 @@ class Scenario:
     # policy's training range (0.5 m from walls, z 0.5-2.0) and well inside the box.
     layout: str = "walls"
     cameras: int = 3
+    led_scale: float = 1.0           # scales [leds] layout (true and configured)
 
 
 # --- cameras -----------------------------------------------------------------------------
@@ -207,8 +226,9 @@ class SitlCameras:
     frame period plus `cam_extra_latency_s` later. Pixels come from the true drone pose at
     t_k (state history at the 2 ms plant step)."""
 
-    def __init__(self, cams, layout_true, reality, history, rng, stamp_offset_s):
+    def __init__(self, cams, layout_true, reality, history, rng, stamp_offset_s, det_cfg=DetectConfig()):
         self.cams, self.layout, self.re, self.hist, self.rng = cams, layout_true, reality, history, rng
+        self.det_cfg = det_cfg
         self.period = 1.0 / reality.fps
         self.phase = rng.uniform(0, self.period, len(cams))
         self.latency = self.period + reality.cam_extra_latency_s
@@ -227,15 +247,47 @@ class SitlCameras:
             key = (c, k)
             if key not in self.cache:
                 tk = self.phase[c] + k * self.period
-                pos, quat = self.hist.pose_at(tk)
-                X = synth.led_world(self.layout, pos, quat)
-                px, _ = synth.observe([cam], X, self.re.noise_px, self.re.dropout, self.re.merge_px,
-                                      rng=self.rng)
-                self.cache[key] = (tk + self.latency - self.stamp_offset_s, px[0])
+                if self.re.render:
+                    blobs = self._render(cam, tk)
+                else:
+                    pos, quat = self.hist.pose_at(tk)
+                    X = synth.led_world(self.layout, pos, quat)
+                    px, _ = synth.observe([cam], X, self.re.noise_px, self.re.dropout,
+                                          self.re.merge_px, rng=self.rng)
+                    blobs = px[0]
+                self.cache[key] = (tk + self.latency - self.stamp_offset_s, blobs)
                 if len(self.cache) > 64:
                     self.cache.pop(next(iter(self.cache)))
             out.append(self.cache[key])
         return out
+
+    def _render(self, cam, tk):
+        """tk = exposure time of the image centre row. Rolling shutter: row y is exposed at
+        tk + (y / H - 0.5) * readout_s; each LED is placed at its own row's time."""
+        re, H = self.re, cam.size[1]
+        pos, quat = self.hist.pose_at(tk)
+        X = synth.led_world(self.layout, pos, quat)
+        if re.readout_s > 0:
+            y = cam.project(X)[0][:, 1]
+            ti = tk + (np.clip(y, 0, H) / H - 0.5) * re.readout_s
+            X = np.array([synth.led_world(self.layout[i:i + 1], *self.hist.pose_at_interp(t))[0]
+                          for i, t in enumerate(ti)])
+            quat = self.hist.pose_at(tk)[1]
+        up = quat_to_matrix(quat)[:, 2]
+        axes = np.repeat(up[None, :], len(X), axis=0)
+        level = render.brightness(X, axes, cam.center, re.led_gain, re.led_half_angle_deg)
+        level[self.rng.random(len(X)) < re.dropout] = 0.0
+        if re.floor_reflect > 0:
+            Xr, ar = X * [1, 1, -1], axes * [1, 1, -1]      # mirror image in the floor z = 0
+            X = np.vstack([X, Xr])
+            level = np.concatenate([level, re.floor_reflect *
+                                    render.brightness(Xr, ar, cam.center, re.led_gain,
+                                                      re.led_half_angle_deg)])
+        px, depth = cam.project(X)
+        level = np.where(depth > 0.05, level, 0.0)
+        px = px + self.rng.normal(0, re.noise_px, px.shape)
+        return render.render_detect(px, level, cam.size, re.psf_sigma, re.bg_noise, self.rng,
+                                    self.det_cfg)
 
     def close(self):
         pass
@@ -252,6 +304,15 @@ class History:
         i = int(round((t - self.t0) / self.dt))
         s = self.states[min(max(i, 0), len(self.states) - 1)]
         return s[0:3], s[6:10]
+
+    def pose_at_interp(self, t):
+        """Position interpolated between plant steps (attitude: nearest step)."""
+        f = (t - self.t0) / self.dt
+        i = min(max(int(np.floor(f)), 0), len(self.states) - 1)
+        j = min(i + 1, len(self.states) - 1)
+        a = min(max(f - i, 0.0), 1.0)
+        pos = (1 - a) * self.states[i][0:3] + a * self.states[j][0:3]
+        return pos, self.pose_at(t)[1]
 
 
 class RecordingLink:
@@ -311,12 +372,18 @@ def run(reality=None, scenario=None, config=None, checkpoint=None, sim_twr=None,
     size = (re.width, re.width * 3 // 4)
     cams_true = synth.room_cameras(sc.cameras, seed=re.seed, size=size, layout=sc.layout)
     cams_cal = [_perturb_camera(c, rng, re.calib_pos_mm, re.calib_rot_deg) for c in cams_true]
+    if re.calib_scale_err:
+        s = 1.0 + re.calib_scale_err
+        cams_cal = [Camera(c.name, c.K, c.dist, c.size, c.R, -c.R @ (c.center * s)) for c in cams_cal]
+    if sc.led_scale != 1.0:
+        cfg["leds"]["layout"] = (np.array(cfg["leds"]["layout"]) * sc.led_scale).tolist()
     layout_cfg = np.array(cfg["leds"]["layout"])
     layout_true = layout_cfg + 1e-3 * re.led_err_mm * rng.normal(0, 1, layout_cfg.shape) / np.sqrt(3)
     hist = History(dt)
     hist.add(plant.state())
     stamp_offset = cfg["cameras"].get("stamp_offset_s", 1.0 / re.fps + 0.002)
-    source = SitlCameras(cams_true, layout_true, re, hist, rng, stamp_offset)
+    source = SitlCameras(cams_true, layout_true, re, hist, rng, stamp_offset,
+                         DetectConfig(**cfg.get("detect", {})))
     link = RecordingLink()
     logs = []
 

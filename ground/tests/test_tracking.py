@@ -214,3 +214,20 @@ def test_stamp_offset_estimator_recovers_delay():
     assert len(delays) == len(on)
     assert abs(est - D) < 0.0006            # +-0.6 ms with ~40 events
     assert delays.min() >= D - 1e-9 and delays.max() <= D + period + 1e-9
+
+
+def test_sitl_render_merges_close_leds_and_resolves_far_ones():
+    """sitl/render.py runs the real detector on rendered spots: two LEDs 2 px apart are one
+    blob, 6 px apart two unbiased blobs; an LED seen from behind is invisible."""
+    from sitl import render
+    from tracking.detect import DetectConfig
+    rng = np.random.default_rng(0)
+    c = np.array([100.3, 80.6])
+    for sep, n in [(2.0, 1), (6.0, 2)]:
+        px = np.array([c, c + [sep, 0]])
+        b = render.render_detect(px, np.array([3.0, 3.0]), (320, 240), 0.8, 2.0, rng, DetectConfig())
+        assert len(b) == n, sep
+    b = b[np.argsort(b[:, 0])]
+    assert np.abs(b - px).max() < 0.15
+    lv = render.brightness(np.zeros((1, 3)), np.array([[0, 0, 1.0]]), [0, 0, -2.0], 3.0, 60.0)
+    assert lv[0] == 0.0

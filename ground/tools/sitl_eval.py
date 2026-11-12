@@ -38,6 +38,7 @@ def main():
     ap.add_argument("--set", action="append", default=[], help="Reality field=value for all flights")
     ap.add_argument("--layout", default="walls", help="camera layout (tracking/synth.py LAYOUTS)")
     ap.add_argument("--cameras", type=int, default=3)
+    ap.add_argument("--led-scale", type=float, default=1.0, help="scale the [leds] layout")
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--json", default=None, help="write all results here")
     args = ap.parse_args()
@@ -47,7 +48,7 @@ def main():
         k, v = kv.split("=")
         over[k] = type(getattr(Reality(), k))(float(v))
     cam = {"320": (320, 187.0), "640": (640, 60.0)}.get(args.cam)
-    scenario = Scenario(layout=args.layout, cameras=args.cameras)
+    scenario = Scenario(layout=args.layout, cameras=args.cameras, led_scale=args.led_scale)
     if args.ideal:
         r = run(replace(Reality(), **over), scenario, config=args.config, checkpoint=args.checkpoint,
                 sim_twr=args.sim_twr, verbose=True)
