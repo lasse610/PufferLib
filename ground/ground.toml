@@ -42,7 +42,9 @@ land_cut_z = 0.03       # m above the floor height recorded at take-off: disarm
 descend_timeout_s = 5.0
 hold_kp = 2.0           # scripted phases: horizontal hold toward the take-off/landing spot
 hold_kd = 1.5
+hold_ki = 0.5
 max_tilt_deg = 12.0
+tilt_fade_m = 0.15
 
 [mapping]
 sim_max_rate = 10.0     # drone.ini max_rate (rad/s at action +-1)
@@ -59,7 +61,8 @@ ch_throttle = 2
 ch_yaw = 3
 ch_arm = 4              # AUX1
 ch_angle = 5            # AUX2 = Betaflight ANGLE mode (blind hold + scripted take-off/landing)
-bf_angle_limit_deg = 55.0  # Betaflight angle_limit (default 55): tilt at full stick in ANGLE
+bf_angle_limit_deg = 60.0  # Betaflight angle_limit: tilt at full stick in ANGLE. CHECK on
+                           # the FC with `get angle_limit` (default 60 in Betaflight 4.5)
 arm_on_us = 2000.0
 arm_off_us = 1000.0
 # Sim body rate (FLU) -> Betaflight stick. See mapping.py and the README bench test.
@@ -74,11 +77,17 @@ yaw = { source = 2, sign = -1.0 }
 enabled = true
 tau_s = 3.0
 range = 0.4
+# "stick": follow the average throttle stick (settles ~5-9% below true hover because the
+# collective is jittery and throttle ~ thrust^(1/gamma) is concave). "thrust": integrate the
+# thrust error (unbiased in theory). SITL, same 128 setups: stick 3 crashes / 119 landed /
+# 51% within 10 cm; thrust 10 / 111 / 40%; off 6 / 115 / 47%. Keep "stick".
+space = "stick"
 
 [safety]
 box_min = [0.3, 0.3, -0.1]
 box_max = [2.7, 3.2, 2.0]
-box_hard_margin = 0.25  # leaving the box -> scripted landing; this far beyond it -> disarm
+box_hard_margin = 0.15  # leaving the box -> scripted landing; this far beyond -> disarm.
+                        # Keep it smaller than the box's clearance from the walls.
 tracking_timeout_s = 0.1
 arm_hold_s = 0.5
 blind_timeout_s = 4.0   # tracking lost in flight: ANGLE-mode hold / slow descent, then disarm
@@ -88,6 +97,11 @@ blind_min_z = 0.15      # tracking lost below this height: disarm instead
 port = "/dev/ttyUSB0"
 baud = 400000           # EdgeTX/handset default for ELRS TX modules (420000 is the RX->FC rate)
 address = 0xC8          # EdgeTX sends 0xEE (transmitter address); try it if frames are ignored
+
+[link]
+# ELRS sends AUX2 (ANGLE switch) round-robin: centre roll/pitch/yaw this long around each
+# ACRO <-> ANGLE switch so the FC never reads angle sticks as rates or vice versa.
+mode_switch_centre_s = 0.06
 
 [cameras]
 calibration = "calib/cameras.json"

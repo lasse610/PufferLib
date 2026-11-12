@@ -25,7 +25,8 @@ import numpy as np
 
 from crsf import CrsfLink
 from flight import Flight, FlightConfig
-from mapping import MappingConfig, action_to_sticks, channels_us, disarm_channels
+from mapping import (MappingConfig, action_to_sticks, angle_to_sticks, channels_us,
+                     disarm_channels, thrust_ratio)
 from obs import build_observation
 from policy import Policy
 from quat import quat_to_matrix
@@ -142,10 +143,15 @@ class GroundStation:
         self.adapt_on = bool(ad.get("enabled", True))
         self.adapt_tau_s = float(ad.get("tau_s", 3.0))
         self.adapt_range = float(ad.get("range", 0.4))
+        self.adapt_space = str(ad.get("space", "stick"))   # "stick" or "thrust", see tick()
         self.hover_cfg = self.mapping.hover_throttle
         self.hover_est = self.mapping.hover_throttle
         self.was_blind = False
         self.blind_u = self.hover_est
+        self.last_tick = None
+        self.last_angle = False
+        self.mode_switch_until = -1.0   # centre roll/pitch/yaw around ACRO <-> ANGLE switches
+        self.mode_switch_centre_s = float(cfg.get("link", {}).get("mode_switch_centre_s", 0.06))
         self.track_since = None   # start of the current run of fresh tracking (resume gate)
         self.bench_action = BENCH_ACTIONS["0"]
         self.last_action = np.zeros(4)
@@ -168,16 +174,21 @@ class GroundStation:
                      f"{np.round(action_to_sticks(self.bench_action, self.mapping), 3).tolist()}")
         elif key == "a" and not self.bench:
             st = self.tracker.state(now)
-            self.safety.request_arm(now, None if st is None else st[4], None if st is None else st[0])
+            if self.safety.request_arm(now, None if st is None else st[4], None if st is None else st[0]):
+                # Each flight starts from the configured hover throttle (a new battery may be
+                # in); the take-off seed and in-flight adaptation calibrate from there.
+                self._set_hover(self.hover_cfg)
         elif key == "l":
             st = self.tracker.state(now)
             if st is not None:
-                self.flight.land(now, st[0])
+                self.flight.land(now, st[0], self.safety.cfg.box_min, self.safety.cfg.box_max)
         elif key == "d":
             self.safety.request_disarm()
 
     def tick(self, now, keys=""):
         """One control step. Returns the channel values sent (us)."""
+        dt = 0.01 if self.last_tick is None else min(max(now - self.last_tick, 0.0), 0.05)
+        self.last_tick = now
         for k in keys:
             self.handle_key(k, now)
         self.tracker.update(self.source.frames(now))
@@ -243,8 +254,7 @@ class GroundStation:
                 # tilt setpoints (Betaflight: full stick = angle_limit).
                 action = np.array([scripted.a0, 0.0, 0.0, 0.0])
                 thr = action_to_sticks(action, m)[3]
-                lim = np.radians(m.bf_angle_limit_deg)
-                ch = channels_us((scripted.roll / lim, scripted.pitch / lim, 0.0, thr),
+                ch = channels_us(angle_to_sticks(scripted.roll, scripted.pitch, thr, m),
                                  self.safety.arm_switch, m, angle=True)
             else:
                 target = self.flight.target_override
@@ -253,16 +263,33 @@ class GroundStation:
                                         max_omega=self.cfg["sim"]["max_omega"])
                 action, _ = self.policy.step(obs)
                 sticks = action_to_sticks(action, m)
-                # Policy flying: on average its throttle holds altitude. Track it slowly and
-                # move the mapping's hover throttle along, so its collective stays near 0.
-                self.hover_est += (0.01 / self.adapt_tau_s) * (sticks[3] - self.hover_est)
-                if self.adapt_on:
-                    self._set_hover(self.hover_est)
+                # Policy flying: track where its throttle sits and move the mapping's hover
+                # throttle there. "thrust" integrates the thrust error (mean thrust = weight,
+                # unbiased); "stick" averages the throttle stick, which settles 5-9% low
+                # (jittery collective, concave throttle curve) but flew clearly better in SITL
+                # (ground.toml [adapt]); the thrust integrator passes the collective's jitter
+                # straight into the hover estimate.
+                if self.adapt_on and self.adapt_space == "thrust":
+                    r = thrust_ratio(action[0], m.sim_twr)
+                    self._set_hover(m.hover_throttle *
+                                    max(1.0 + (dt / self.adapt_tau_s) * (r - 1.0), 0.5) ** (1.0 / m.gamma))
+                elif self.adapt_on:
+                    self._set_hover(self.hover_est + (dt / self.adapt_tau_s) * (sticks[3] - self.hover_est))
                 ch = channels_us(sticks, self.safety.arm_switch, m)
         elif self.safety.arm_switch:
             ch = channels_us(None, True, m)  # arming: switch high, zero throttle
         else:
             ch = disarm_channels(m)
+        # ELRS sends AUX2 (ANGLE) round-robin, so a mode switch reaches the FC a few packets
+        # after the sticks. Centre roll/pitch/yaw for 60 ms around each switch: centred sticks
+        # mean "zero rate" in ACRO and "level" in ANGLE, safe whichever mode the FC is in.
+        angle_now = ch[m.ch_angle] > 1500
+        if angle_now != self.last_angle:
+            self.mode_switch_until = now + self.mode_switch_centre_s
+            self.last_angle = angle_now
+        if now < self.mode_switch_until:
+            ch = list(ch)
+            ch[m.ch_roll] = ch[m.ch_pitch] = ch[m.ch_yaw] = 1500.0
         self.link.send_us(ch)
         self.last_action = action
         if self.csv is not None:

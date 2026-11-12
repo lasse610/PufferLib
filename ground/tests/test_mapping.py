@@ -57,3 +57,13 @@ def test_channels():
         MappingConfig.from_dict({"bogus": 1})
     m = MappingConfig.from_dict({"yaw": {"source": 2, "sign": 1.0}, "hover_throttle": 0.4})
     assert m.yaw.sign == 1.0 and m.hover_throttle == 0.4
+
+
+def test_angle_sticks_follow_axis_signs():
+    from mapping import angle_to_sticks
+    cfg = MappingConfig()
+    r, p, y, thr = angle_to_sticks(0.1, 0.2, 0.3, cfg)
+    assert r > 0 and p > 0 and y == 0 and thr == 0.3
+    flipped = MappingConfig.from_dict({"pitch": {"source": 1, "sign": -1.0}})
+    r2, p2, _, _ = angle_to_sticks(0.1, 0.2, 0.3, flipped)
+    assert r2 == r and p2 == -p      # a sign fixed in the bench test also fixes the tilt hold

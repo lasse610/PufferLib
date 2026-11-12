@@ -61,7 +61,10 @@ class FlightConfig:
     descend_timeout_s: float = 5.0 # disarm anyway after this plus 2x the expected descent time
     hold_kp: float = 2.0           # horizontal hold: accel (m/s^2) per m of position error
     hold_kd: float = 1.5           # ... and per m/s of velocity
+    hold_ki: float = 0.5           # ... and per m*s of integrated error (FC level trim is
+                                   # often 1-3 deg off: ~0.25 m steady offset without it)
     max_tilt_deg: float = 12.0
+    tilt_fade_m: float = 0.15      # tilt setpoints fade out over this height above the floor
 
 
 def ratio_to_a0(ratio, twr):
@@ -79,7 +82,9 @@ class Flight:
         self.iz, self.last_now = 0.0, None
         self.floor_z = 0.0      # tracked height of the drone resting on the floor
         self.hold_xy = np.zeros(2)
+        self.hold_i = np.zeros(2)
         self.descend_deadline = 0.0
+        self.descend_top = 0.0
 
     def start(self, now, pos):
         """Called when arming completes; pos = tracked position on the floor."""
@@ -88,11 +93,15 @@ class Flight:
         # Capped: armed on the floor the FC is a few cm up; never trust a higher value.
         self.floor_z = min(float(pos[2]), 0.10)
         self.hold_xy = np.array(pos[:2], float)
+        self.hold_i = np.zeros(2)
 
-    def land(self, now, pos):
+    def land(self, now, pos, box_min=None, box_max=None):
         if self.phase == "takeoff":
             # Still below handover height: the policy never flew there, descend directly.
-            self._descend(now, pos, pos[:2])
+            hold = np.asarray(pos[:2], float)
+            if box_min is not None:
+                hold = np.clip(hold, np.asarray(box_min[:2]) + 0.3, np.asarray(box_max[:2]) - 0.3)
+            self._descend(now, pos, hold)
         elif self.phase == "policy":
             self.land_target = np.array([pos[0], pos[1], self.cfg.land_z])
             self.phase, self.t0 = "approach", now
@@ -110,8 +119,10 @@ class Flight:
         self.phase, self.t0 = "descend", now
         self.iz, self.last_now = 0.0, None
         self.hold_xy = np.array(hold_xy, float)
+        self.hold_i = np.zeros(2)
         height = max(float(pos[2]) - self.floor_z, 0.0)
         self.descend_deadline = now + c.descend_timeout_s + 2.0 * height / c.descend_speed
+        self.descend_top = float(pos[2])
 
     def stop(self):
         self.phase = "idle"
@@ -121,17 +132,22 @@ class Flight:
         """Target the policy should fly to instead of the operator's, or None."""
         return self.land_target if self.phase == "approach" else None
 
-    def _tilt(self, pos, vel, quat):
+    def _tilt(self, pos, vel, quat, dt=0.0):
         """ANGLE-mode roll/pitch setpoints (rad) that steer toward hold_xy."""
         c = self.cfg
-        a = c.hold_kp * (self.hold_xy - np.asarray(pos[:2])) - c.hold_kd * np.asarray(vel[:2])
+        err = self.hold_xy - np.asarray(pos[:2])
+        self.hold_i = np.clip(self.hold_i + err * dt, -0.3, 0.3)   # anti-windup: <= 0.15 m/s^2
+        a = c.hold_kp * err - c.hold_kd * np.asarray(vel[:2]) + c.hold_ki * self.hold_i
         w, x, y, z = quat
         yaw = np.arctan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
         ax = np.cos(yaw) * a[0] + np.sin(yaw) * a[1]       # body forward
         ay = -np.sin(yaw) * a[0] + np.cos(yaw) * a[1]      # body left
         lim = np.radians(c.max_tilt_deg)
+        # Fade out close to the floor so the drone touches down level.
+        fade = float(np.clip((pos[2] - self.floor_z) / c.tilt_fade_m, 0.0, 1.0))
         # Nose down accelerates forward (+x); roll right accelerates to the right (-y).
-        return float(np.clip(np.arctan2(-ay, G), -lim, lim)), float(np.clip(np.arctan2(ax, G), -lim, lim))
+        return (fade * float(np.clip(np.arctan2(-ay, G), -lim, lim)),
+                fade * float(np.clip(np.arctan2(ax, G), -lim, lim)))
 
     def _speed_hold(self, now, vz_ref, vz, cap):
         c = self.cfg
@@ -157,9 +173,10 @@ class Flight:
                 self.phase = "done"
                 return CUT, "disarm:takeoff timeout"
             cap = c.max_ratio * min(dt / c.spool_s, 1.0)
+            hdt = 0.0 if self.last_now is None else min(now - self.last_now, 0.05)
             a0 = self._speed_hold(now, c.climb_speed, vz, max(cap, 1e-3))
             # No tilt while still on the floor (no thrust yet): only steer once airborne.
-            roll, pitch = self._tilt(pos, vel, quat) if z > self.floor_z + 0.03 else (0.0, 0.0)
+            roll, pitch = self._tilt(pos, vel, quat, hdt) if z > self.floor_z + 0.03 else (0.0, 0.0)
             return Scripted(a0, roll, pitch), None
         if self.phase == "policy":
             return None, None
@@ -170,11 +187,15 @@ class Flight:
             else:
                 return None, None
         if self.phase == "descend":
+            if z > self.descend_top:      # rose (overshoot): extend the deadline to match
+                self.descend_deadline += 2.0 * (z - self.descend_top) / c.descend_speed
+                self.descend_top = z
             landed = z < self.floor_z + c.land_cut_z
             if landed or now > self.descend_deadline:
                 self.phase = "done"
                 return CUT, ("disarm:landed" if landed else "disarm:descend timeout")
+            hdt = 0.0 if self.last_now is None else min(now - self.last_now, 0.05)
             a0 = self._speed_hold(now, -c.descend_speed, vz, c.max_ratio)
-            roll, pitch = self._tilt(pos, vel, quat)
+            roll, pitch = self._tilt(pos, vel, quat, hdt)
             return Scripted(a0, roll, pitch), None
         return CUT, None

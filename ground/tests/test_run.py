@@ -207,3 +207,28 @@ def test_tracking_loss_near_floor_disarms(station):
     station.source.visible = False
     ch, t = run_ticks(station, t, 15)
     assert not armed(ch) and station.safety.state == "disarmed"
+
+
+def test_hover_adaptation_settles_on_mean_thrust(station):
+    """Jittery collective whose MEAN THRUST is hover: the adapted hover throttle must not
+    drift (averaging throttle sticks instead would drift ~5-9% low). Drives run.py's tick
+    with the policy output replaced by alternating collectives."""
+    from mapping import thrust_ratio
+    m = station.mapping
+    a_hi = 0.6
+    r_hi = thrust_ratio(a_hi, m.sim_twr)
+    a_lo = (2.0 - r_hi) - 1.0                        # mean thrust ratio of the pair = 1
+    assert abs(0.5 * (r_hi + thrust_ratio(a_lo, m.sim_twr)) - 1.0) < 1e-9
+    _, t = run_ticks(station, 10.0, 20)
+    _, t = run_ticks(station, t, 70, {0: "a"})       # synthetic drone at 0.8 m: policy flies
+    assert station.flight.phase == "policy"
+    station.adapt_space = "thrust"                   # this test is about the thrust-space mode
+    seq = iter([a_hi, a_lo] * 2000)
+    station.policy.step = lambda obs: (np.array([next(seq), 0.0, 0.0, 0.0]), None)
+    h0 = m.hover_throttle
+    _, t = run_ticks(station, t, 3000)               # 30 s
+    assert abs(m.hover_throttle / h0 - 1.0) < 0.01
+    # Mean thrust above hover -> the hover throttle must rise (and vice versa).
+    station.policy.step = lambda obs: (np.array([0.2, 0.0, 0.0, 0.0]), None)
+    _, t = run_ticks(station, t, 300)
+    assert m.hover_throttle > h0 * 1.02

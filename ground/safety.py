@@ -27,7 +27,7 @@ import numpy as np
 class SafetyConfig:
     box_min: tuple = (0.3, 0.3, -0.1)   # world frame, m
     box_max: tuple = (2.7, 3.2, 2.0)
-    box_hard_margin: float = 0.25        # m beyond the box: disarm
+    box_hard_margin: float = 0.15        # m beyond the box: disarm (keep < wall clearance)
     tracking_timeout_s: float = 0.1
     arm_hold_s: float = 0.5
     blind_timeout_s: float = 4.0
@@ -37,6 +37,8 @@ class SafetyConfig:
 class Safety:
     def __init__(self, cfg, log=print):
         self.cfg, self.log = cfg, log
+        size = np.asarray(cfg.box_max) - np.asarray(cfg.box_min)
+        assert np.all(size[:2] > 0.6), "safety box must be wider than 0.6 m (recovery holds 0.3 m inside)"
         self.state = "disarmed"
         self.reason = "start"
         self.arm_time = None

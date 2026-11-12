@@ -125,6 +125,10 @@ class Reality:
     # radio and ground station
     packet_hz: float = 250.0
     air_latency_s: float = 0.002
+    aux_slots: int = 7               # ELRS hybrid: AUX2..AUX8 share one slot per packet, so
+                                     # the ANGLE switch (AUX2) updates every aux_slots packets
+    angle_trim_deg: float = 0.0      # FC accelerometer trim: ANGLE mode levels this far off
+    angle_limit_scale: float = 1.0   # FC angle_limit / the configured bf_angle_limit_deg
     compute_s: float = 0.004         # tracking + policy time before the frame is sent
     # cameras
     width: int = 320
@@ -152,6 +156,7 @@ class Reality:
             hover_throttle_err=r.uniform(-0.15, 0.15), gamma_true=r.uniform(1.6, 2.4),
             sag_start=sag, sag_end=sag - r.uniform(0.0, 0.05),
             packet_hz=float(r.choice([150.0, 250.0, 500.0])), air_latency_s=r.uniform(0.001, 0.004),
+            aux_slots=7, angle_trim_deg=r.uniform(0.0, 3.0), angle_limit_scale=r.uniform(0.9, 1.1),
             compute_s=r.uniform(0.002, 0.010), width=int(width), fps=float(fps),
             cam_extra_latency_s=r.uniform(0.002, 0.006), noise_px=r.uniform(0.05, 0.3),
             dropout=r.uniform(0.0, 0.05), calib_pos_mm=r.uniform(0.0, 3.0),
@@ -330,6 +335,10 @@ def run(reality=None, scenario=None, config=None, checkpoint=None, sim_twr=None,
     next_arm_try = sc.arm_at_s
     ch_arm, ch_angle = m.get("ch_arm", 4), m.get("ch_angle", 5)
     angle_gain = 6.0               # 1/s: Betaflight ANGLE mode, rate per rad of tilt error
+    packet_i, aux_phase = 0, int(rng.integers(re.aux_slots))
+    fc_angle = False               # ANGLE switch as the FC last received it (round-robin)
+    trim_dir = rng.uniform(0, 2 * np.pi)
+    trim = np.radians(re.angle_trim_deg) * np.array([np.cos(trim_dir), np.sin(trim_dir)])
 
     crash, crash_reason, crash_t = False, "", None
     airborne = False
@@ -370,10 +379,13 @@ def run(reality=None, scenario=None, config=None, checkpoint=None, sim_twr=None,
             tx_latest = pending.pop(0)[1]
         if t >= next_packet:
             if tx_latest is not None:
-                in_air.append((t + re.air_latency_s, tx_latest))
+                in_air.append((t + re.air_latency_s, tx_latest, packet_i % re.aux_slots == aux_phase))
+            packet_i += 1
             next_packet += 1.0 / re.packet_hz
         while in_air and in_air[0][0] <= t:
-            fc_ch = in_air.pop(0)[1]
+            _, fc_ch, aux_slot = in_air.pop(0)
+            if aux_slot:
+                fc_angle = fc_ch[ch_angle] > 1500
 
         # Virtual Betaflight.
         armed = fc_ch is not None and fc_ch[ch_arm] > 1500
@@ -394,16 +406,16 @@ def run(reality=None, scenario=None, config=None, checkpoint=None, sim_twr=None,
         rate = np.radians(m["bf_rate_dps"]) * re.rate_scale
         # Physical truth (see mapping.py): roll high = +wx, pitch high = +wy, yaw high = -wz.
         w = np.array([sm[0], sm[1], -sm[2]]) * rate
-        if fc_ch is not None and fc_ch[ch_angle] > 1500:
+        if fc_ch is not None and fc_angle:
             # ANGLE mode: roll/pitch sticks are attitude setpoints (full stick = angle limit),
             # yaw stick stays a rate. Euler ZYX in the FLU body frame: +roll = roll right,
             # +pitch = nose down.
             R = quat_to_matrix(hist.states[-1][6:10])
             pitch = -np.arcsin(np.clip(R[2, 0], -1.0, 1.0))
             roll = np.arctan2(R[2, 1], R[2, 2])
-            lim = np.radians(m.get("bf_angle_limit_deg", 55.0))
-            w[0] = angle_gain * (sm[0] * lim - roll)
-            w[1] = angle_gain * (sm[1] * lim - pitch)
+            lim = np.radians(m.get("bf_angle_limit_deg", 60.0)) * re.angle_limit_scale
+            w[0] = angle_gain * (sm[0] * lim + trim[0] - roll)
+            w[1] = angle_gain * (sm[1] * lim + trim[1] - pitch)
         plant.step([ratio_to_a0(ratio, plant_twr), *(w / max_rate)], armed)
 
         # Floor, walls, ceiling.

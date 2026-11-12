@@ -54,7 +54,7 @@ class MappingConfig:
     arm_on_us: float = 2000.0
     arm_off_us: float = 1000.0
     ch_angle: int = 5              # AUX2: Betaflight ANGLE mode (failsafe + scripted phases)
-    bf_angle_limit_deg: float = 55.0  # Betaflight angle_limit: tilt at full stick in ANGLE
+    bf_angle_limit_deg: float = 60.0  # Betaflight angle_limit: tilt at full stick in ANGLE
 
     @classmethod
     def from_dict(cls, d):
@@ -83,6 +83,19 @@ def action_to_sticks(action, cfg):
     u = cfg.hover_throttle * thrust_ratio(a[0], cfg.sim_twr) ** (1.0 / cfg.gamma)
     u = float(np.clip(u, cfg.throttle_min, cfg.throttle_max))
     return stick(cfg.roll), stick(cfg.pitch), stick(cfg.yaw), u
+
+
+def angle_to_sticks(roll, pitch, thr, cfg):
+    """ANGLE-mode attitude setpoints (rad, sim body axes: +roll = rotation about +x = roll
+    right, +pitch = about +y = nose down) -> sticks, through the same [mapping] axis
+    source/sign as the policy's rates, so a sign fixed in the bench test fixes both."""
+    lim = np.radians(cfg.bf_angle_limit_deg)
+    ang = (roll, pitch, 0.0)
+
+    def stick(m):
+        return float(np.clip(m.sign * ang[m.source] / lim, -1.0, 1.0))
+
+    return stick(cfg.roll), stick(cfg.pitch), stick(cfg.yaw), thr
 
 
 def channels_us(sticks, armed, cfg, n=16, angle=False):

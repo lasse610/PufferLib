@@ -88,10 +88,12 @@ In Betaflight Configurator (CLI names in brackets):
 1. **Receiver**: Serial-based receiver, CRSF (the Mobula6 ELRS / Meteor65 Pro receivers are
    on a UART already set up). Channel map `AETR1234`. Deadband 0 [`deadband = 0`,
    `yaw_deadband = 0`].
-2. **Modes**: ARM on AUX1, range 1700-2100. ANGLE on AUX2, range 1700-2100: this is the
-   tracking-loss failsafe (`safety.py` blind hold); otherwise the drone flies in ACRO. In
-   ELRS hybrid switch mode AUX2 is sent round-robin, so the switch reaches the FC a few
-   packets later than AUX1; that is fine for a failsafe.
+2. **Modes**: ARM on AUX1, range 1700-2100. ANGLE on AUX2, range 1700-2100: used for the
+   scripted take-off and landing, the soft-box recovery and the tracking-loss blind hold;
+   the policy flies in ACRO. In ELRS hybrid switch mode AUX2 is sent round-robin, so a mode
+   switch reaches the FC a few packets after the sticks; `run.py` centres roll/pitch/yaw for
+   `[link] mode_switch_centre_s` (60 ms) around each switch. Check `get angle_limit` in the
+   CLI and put it in `[mapping] bf_angle_limit_deg` (scripted tilt sticks are scaled by it).
 3. **Airmode** on (Configuration tab "Permanently enable Airmode", or AIR MODE on AUX1
    together with ARM). The sim's rate loop desaturates like airmode.
 4. **Rates**: type ACTUAL [`rates_type = ACTUAL`]. Roll, pitch, yaw: center sensitivity
@@ -177,7 +179,9 @@ prints position, nose and up axes, and body rates at 5 Hz.
 | 4 / 5 | thrust +0.3 / -0.5 | Throttle above / below hover |
 
 AUX1 must stay at 1000 throughout. If a direction is wrong, flip `sign` for that axis under
-`[mapping]`, not the Betaflight settings.
+`[mapping]`, not the Betaflight settings. The scripted ANGLE-mode tilt goes through the same
+axis signs, so one fix covers both. With AUX2 high in the Receiver tab (ANGLE), the model
+preview should tilt the same way as in steps 1 and 2 when the hold steers (see C).
 
 Why these defaults: the sim body frame is FLU and rates are right-handed, so +x lifts the left
 side (= roll right), +y tips the nose down (= pitch forward), +z turns the nose left. Betaflight
@@ -187,7 +191,10 @@ sticks: roll high = roll right, pitch high = nose down, yaw high = nose right. O
 goes high, throttle is held low for 0.5 s, then the policy runs and the motors change speed.
 Press SPACE: motors stop at once and the drone stays disarmed (re-arm refused until restart).
 Restart; arm; cover the drone with a box: disarm within ~0.1 s. Restart; arm; carry it out of
-the safety box: disarm.
+the safety box: AUX2 goes high (scripted landing) and the throttle drops toward the descent
+value; carry it `box_hard_margin` further: disarm. While the scripted landing holds a spot,
+carry the drone 20 cm sideways: in the Receiver tab the roll/pitch sticks should point back
+toward the spot (e.g. drone moved to its right -> roll stick left).
 
 ## Thrust calibration (MEASURE)
 
@@ -216,16 +223,18 @@ the safety box: disarm.
       ANGLE on AUX2 (verify with props off: AUX2 high + tilting the drone by hand spins up
       the low-side motors).
 - [ ] Tracking lost in flight: ANGLE-mode hold at the learned hover throttle for 1 s, then
-      0.9x for 0.5 s and hover throttle again (a steady descent of roughly 0.9 m/s, not an
-      accelerating fall), policy resumes 0.15 s after tracking is back, disarm after
-      `blind_timeout_s` (4 s). Lost below `blind_min_z` (0.15 m): disarm at once.
+      0.9x for 0.5 s and the learned value again; it settles a few % below true hover
+      (`[adapt]`), so expect a slowly accelerating descent rather than a hold. The policy
+      resumes 0.15 s after tracking is back; disarm after `blind_timeout_s` (4 s). Lost
+      below `blind_min_z` (0.15 m): disarm at once.
 - [ ] Prop guards/ducts on, people out of the volume, soft floor, eye protection.
 - [ ] Hand on SPACE. Sequence after `a`: 0.5 s arm hold at zero throttle, then a scripted
-      take-off (zero body rates, climb at 0.3 m/s from tracked vertical speed, `[flight]` in
-      `ground.toml`) until the tracked height passes `handover_z` (0.25 m), then the bedroom
-      policy flies to `[target]`. No handover within 3 s -> disarm. `l` = landing: the policy
-      flies to 0.5 m above the spot, then a scripted descent at 0.3 m/s, disarm below 4 cm.
-      The scripted phases do not control horizontal position: expect a little drift.
+      take-off in ANGLE mode (climb at 0.3 m/s from tracked vertical speed, horizontal hold
+      over the take-off spot, `[flight]` in `ground.toml`) until the tracked height passes
+      `handover_z` (0.25 m), then the bedroom policy flies to `[target]`. No handover within
+      3 s -> disarm. `l` = landing: the policy flies to 0.7 m above the spot, then a scripted
+      ANGLE-mode descent at 0.3 m/s with the same hold, disarm 3 cm above the floor height
+      recorded at arming. Leaving the safety box also triggers the scripted landing.
 - [ ] After the flight: look at `logs/run-*.csv` (state, actions, channels per tick).
 
 ## Hardware-free testing
