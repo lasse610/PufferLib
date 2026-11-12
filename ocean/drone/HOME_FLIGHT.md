@@ -18,17 +18,20 @@ ExpressLRS to Betaflight; position comes from home-built IR-LED camera tracking.
   simulated cameras, ELRS link (packet rate, AUX round-robin) and a virtual Betaflight (true
   throttle curve, battery sag, ANGLE mode with trim, rate I-term with iterm_relax). Cameras
   are rendered: each LED is a blurred spot (brightness from distance and the LED's emission
-  cone) found by the ground station's own detector, plus floor reflections, rolling
-  shutter, frame timing and calibration error. `uv run python ground/tools/sitl_eval.py
+  cone) found by the ground station's own detector, plus rolling shutter, frame timing and
+  calibration error. Camera stands are obstacles. (Floor reflections are modelled but never
+  reach a camera: the LEDs face up.) `uv run python ground/tools/sitl_eval.py
   --layout stands --cameras 4 --n 128` sweeps random hardware setups.
 - **Reviews** (2026-11-12): three independent reviews (link/Betaflight/ELRS against their
-  sources; tracking, policy parity and SITL; the C sim). Their fixes are in; the biggest
-  was that the old SITL camera model was optimistic (below).
+  sources; tracking, policy parity and SITL; the C sim), then a fourth of the fixes. All
+  findings are fixed. The biggest: the old SITL camera model was optimistic (below), and
+  disarm was never sent after a closed terminal (now tested end to end with ptys).
 
-**Planned setup: a "virtual room"**: a 1.6 x 1.6 m flight area inside the bedroom with 4
-cameras on 2.2 m stands around it (`ground/README.md`, Cameras), and the two-rod LED cross
-(`ground/README.md`, LED layout). The policy needs no retraining for it: it never sees
-absolute position, only the target offset.
+**Planned setup: a "virtual room"**: a 1.6 x 1.6 m flight area in the middle of the
+bedroom (the safety box), 3 cameras high up around it, on the walls or on 2.2 m stands
+(`ground/README.md`, Cameras), and the two-rod LED cross (`ground/README.md`, LED layout).
+The policy needs no retraining for it: it never sees absolute position, only the target
+offset.
 
 | SITL with rendered cameras, M1, 128 random setups | crashed | clean landings | never took off |
 |---|---|---|---|
@@ -39,7 +42,22 @@ absolute position, only the target offset.
 | **same, fresh seeds 8000** | 3 | 123 | 2 |
 | virtual room, 3 cameras, two-rod cross | 3 | 117 | 5 |
 
-Policy precision in all flyable rows: ~57% of the time within 10 cm, mean error ~13 cm.
+Final check after the fourth review's fixes (stands as obstacles, calibration error within
+the README's acceptance, brighter wide-angle LEDs, Betaflight's I-term reset), fresh seeds
+9000-9127, two-rod cross:
+
+| SITL, 128 random setups each | crashed | clean landings |
+|---|---|---|
+| small area, 4 cameras on stands | 5 | 121 |
+| small area, 3 cameras on stands | 5 | 119 |
+| **small area, 3 cameras on the walls** | **5** | **120** |
+| whole room, 3 cameras on the walls | 16 (10 into walls) | 104 |
+
+So the gain comes from flying a small area with clearance around it, not from where the
+cameras are: wall cameras watching the small area do as well as stands (the earlier
+"stands vs walls" rows compared different task sizes). A 4th camera makes no difference.
+
+Policy precision in all flyable rows: ~56% of the time within 10 cm, mean error ~13.5 cm.
 Earlier numbers in this file's history (0-1 crashes of 128) came from the old camera model,
 which treated LEDs as points that merged only below 1.5 px; real blobs are 2-4 px.
 
@@ -49,8 +67,8 @@ which treated LEDs as points that merged only below 1.5 px; real blobs are 2-4 p
 |---|---|
 | LED pattern size | the deciding factor: LEDs closer than ~4 px in an image merge. Two-rod cross ~16/17 cm (README) = old pattern at 28 cm |
 | Wide-angle SMD LEDs, facing up | the emission cone matters at the cameras' ~40-50 deg view angle; 5 mm LEDs are too narrow |
-| Virtual room (cameras close) vs wall cameras | 3-4 vs 24 crashes of 128 with the same LEDs |
-| 4th camera | no clear crash difference (3 vs 4 of 128), fewer failed take-offs (5 vs 2); optional |
+| Small flight area with clearance (virtual room) vs the whole room | 5 vs 16 crashes of 128; camera position (walls or stands) does not matter |
+| 3 vs 4 cameras | 5 vs 5 crashes of 128: 3 are enough |
 | Camera height and aim | 2.2 m, aimed at 0.6 m: the take-off spot must sit well inside every image |
 | 320x240 @ 187 fps, not 640x480 @ 60 | unsynced cameras at 60 fps rarely give frame pairs within 6 ms |
 | Betaflight I-term | the policy (trained without one) flies the same with I/P 6-14 (0-1 crashes of 128, old camera model) |

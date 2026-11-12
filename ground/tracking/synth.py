@@ -65,8 +65,13 @@ LAYOUTS = {
         "hard_margin": 0.4,          # the real walls are >= 0.6 m beyond the box
         "waypoints": ([1.1, 1.0, 0.6], [1.9, 1.8, 1.3]),
         "target": [1.5, 1.4, 1.0],
+        "stand_obstacles": True,     # SITL: the stands (pole + tripod legs) are obstacles
     },
 }
+# Wall cameras flying the virtual room's small area: separates camera placement from the
+# size of the task when comparing "walls" and "stands".
+LAYOUTS["walls_small"] = dict(LAYOUTS["walls"], **{k: LAYOUTS["stands"][k] for k in
+                                                   ("box", "hard_margin", "waypoints", "target")})
 
 
 def room_cameras(n=3, seed=0, size=(320, 240), layout="walls"):

@@ -214,6 +214,11 @@ def test_stamp_offset_estimator_recovers_delay():
     assert len(delays) == len(on)
     assert abs(est - D) < 0.0006            # +-0.6 ms with ~40 events
     assert delays.min() >= D - 1e-9 and delays.max() <= D + period + 1e-9
+    # A frame the reader skipped makes the first seen frame one period late: that event is
+    # dropped, and the median shrugs off any that slip through.
+    late = [(t + period if abs(t - D - on[3]) < period else t, v) for t, v in frames]
+    est2, d2 = stamp_offset.estimate_offset(on, late, period, skipped=[on[3] + D])
+    assert len(d2) == len(on) - 1 and abs(est2 - D) < 0.0006
 
 
 def test_sitl_render_merges_close_leds_and_resolves_far_ones():

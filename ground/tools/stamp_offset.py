@@ -1,19 +1,25 @@
 """Measure each camera's timestamp offset (`[cameras] stamp_offset_s`) with an LED that the
 laptop switches at known times.
 
-Wiring: the USB-UART adapter that drives the TX module (or any other one). IR LED anode to
-the adapter's 3.3 V (VCC) pin through 330 Ohm, cathode to its RTS pin. RTS is active low:
-asserting it pulls the pin low and lights the LED. Hold the LED near the middle of every
-camera's image (rolling shutter: the offset is defined for the image centre), room dark or
-exposure low, as in flight.
+Wiring: a USB-UART adapter (ideally a spare one; if you use the TX module's adapter,
+disconnect the LED before flying). IR LED anode to the adapter's **3.3 V** pin through
+330 Ohm, cathode to its RTS pin. RTS is active low: asserting it pulls the pin low and lights
+the LED. Use the 3.3 V pin even on a 5 V-capable adapter: from a 5 V pin the LED glows while
+"off" (RTS high is only 3.3 V) and the tool reports it never switched. Hold the LED near the
+middle of every camera's image (rolling shutter: the offset is defined for the image
+centre), room dark or exposure low, as in flight.
 
-    uv run python tools/stamp_offset.py --port /dev/ttyUSB0 --events 60
+    uv run python tools/stamp_offset.py --port /dev/ttyUSB0 --events 60 --exposure-ms 0.5
 
 For each switch-on the first frame that shows the LED was exposed at a uniformly random
 time in the frame period after the switch, so its raw stamp minus the switch time is
-D + U(0, period), where D is the stamp's delay after exposure. Estimate: D = mean - period/2.
-The spread (max - min) should be close to one frame period; much more means missed frames
-or USB jitter. The switch time is the midpoint of the RTS control request (~1 ms over USB).
+D + U(0, period), where D is the stamp's delay after the exposure. Estimate: median -
+period/2 (the median ignores the odd +1-frame outlier). A bright LED already shows when it
+comes on during the exposure, which shortens the measured delay by about half the exposure
+time: pass the exposure (`--exposure-ms`, from v4l2-ctl; exposure_absolute is in 100 us
+units on many drivers) to add it back. Events next to frames the reader skipped are
+dropped. The spread (max - min) should be close to one frame period; much more means
+missed frames or USB jitter. The switch time is the midpoint of the RTS request (~1 ms).
 """
 
 import argparse
@@ -29,15 +35,19 @@ from run import load_config  # noqa: E402
 from tracking.detect import DetectConfig  # noqa: E402
 
 
-def estimate_offset(on_times, frames, period, window=0.1):
+def estimate_offset(on_times, frames, period, window=0.1, exposure_s=0.0, skipped=()):
     """on_times: switch-on times. frames: list of (raw stamp, LED visible) in time order.
+    skipped: stamps where the reader missed a frame; events within 3 periods are dropped.
     Returns (offset estimate, delays) where delays[i] = first visible stamp - on_times[i]
     (events with no visible frame within `window` s, or already visible before the switch,
-    are skipped)."""
+    are skipped too)."""
     stamps = np.array([f[0] for f in frames])
     seen = np.array([bool(f[1]) for f in frames])
+    skipped = np.asarray(skipped, float)
     delays = []
     for t0 in on_times:
+        if len(skipped) and np.any(np.abs(skipped - t0) < 3 * period + window / 2):
+            continue
         before = (stamps < t0) & (stamps > t0 - 2 * period)
         if np.any(seen[before]):      # LED was not off before this switch: skip
             continue
@@ -47,7 +57,7 @@ def estimate_offset(on_times, frames, period, window=0.1):
     delays = np.array(delays)
     if len(delays) == 0:
         return None, delays
-    return float(np.mean(delays) - period / 2), delays
+    return float(np.median(delays) - period / 2 + exposure_s / 2), delays
 
 
 def main():
@@ -55,6 +65,7 @@ def main():
     ap.add_argument("--config", default=str(Path(__file__).resolve().parents[1] / "ground.toml"))
     ap.add_argument("--port", default=None, help="USB-UART with the LED on RTS (default: [crsf] port)")
     ap.add_argument("--events", type=int, default=60)
+    ap.add_argument("--exposure-ms", type=float, default=0.0, help="camera exposure time (bias correction)")
     args = ap.parse_args()
 
     import serial  # pyserial
@@ -111,8 +122,9 @@ def main():
 
     for k, dev in enumerate(c["devices"]):
         fr = [f for f in frames[k] if f[1] is not None]
-        skipped = len(frames[k]) - len(fr)
-        off, d = estimate_offset(on_times, fr, period)
+        gaps = [f[0] for f in frames[k] if f[1] is None]
+        skipped = len(gaps)
+        off, d = estimate_offset(on_times, fr, period, exposure_s=1e-3 * args.exposure_ms, skipped=gaps)
         if off is None:
             print(f"{dev}: LED never seen; check wiring, exposure and that the LED is in view")
             continue

@@ -18,7 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from sitl.sim import Reality, Scenario, run  # noqa: E402
+from sitl.sim import Reality, Scenario, _load_lib, run  # noqa: E402
 
 
 def _one(job):
@@ -56,6 +56,7 @@ def main():
         return
     jobs = [(replace(Reality.random(args.seed0 + i, cam), **over), args.checkpoint, args.sim_twr, args.config,
              scenario) for i in range(args.n)]
+    _load_lib()          # build the plant library once, before the workers start
     with Pool(args.jobs) as pool:
         res = pool.map(_one, jobs)
 

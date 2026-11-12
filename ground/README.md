@@ -41,8 +41,14 @@ The C parity tests need a C compiler (`sudo apt install clang` or gcc); they ski
 ### Cameras
 
 **Placement: a "virtual room"** (SITL layout `stands`, `tracking/synth.py`). The flight
-area is a 1.6 x 1.6 m square of the bedroom floor next to the laptop's wall; the safety box
-in `ground.toml`, not the walls, is its boundary, and the real walls stay >= 0.6 m away.
+area is a 1.6 x 1.6 m square of the bedroom floor; the safety box in `ground.toml`, not the
+walls, is its boundary, and the real walls stay >= 0.6 m away. What matters in SITL is the
+small area with clearance around it: cameras high on the walls watching it (layout
+`walls_small`) do as well as stands, so use whatever mounting is easiest. 3 cameras are
+enough. Keep stands, tripod legs and furniture outside the hard box (box +
+`box_hard_margin`): a hard-box disarm drops the drone where it is. Stands in the room
+corners have their tripod legs (~0.4 m footprint) inside the hard box's corners, which is
+one more reason to prefer wall or shelf mounting (also cheaper: no stands).
 
 ```
    ┌─────────────── bedroom ───────────────┐
@@ -67,7 +73,6 @@ in `ground.toml`, not the walls, is its boundary, and the real walls stay >= 0.6
   passive extension), ~6 m to C3 (camera cable + a 5 m active extension). Passive USB 2.0
   stops working reliably past ~5 m in total; do not use cheap USB-over-Ethernet extenders
   (many are USB 1.1).
-- A 4th camera (far corner) removes most remaining tracking dropouts (SITL below).
 - Nothing may move after calibration.
 
 - `v4l2-ctl --list-devices` shows the cameras. Use the stable names under
@@ -94,7 +99,9 @@ in `ground.toml`, not the walls, is its boundary, and the real walls stay >= 0.6
 - **Timestamp offset** (`[cameras] stamp_offset_s`, the delay from exposure to the frame's
   stamp): wire an IR LED from the USB-UART adapter's 3.3 V pin through 330 Ohm to its RTS pin,
   hold it in the middle of every camera's view, and run
-  `uv run python tools/stamp_offset.py --events 60`. It switches the LED at known times and
+  `uv run python tools/stamp_offset.py --events 60 --exposure-ms <exposure>` (see the tool's
+  help for the exposure units). Use the 3.3 V pin, and disconnect the LED before flying if it
+  is on the TX module's adapter. It switches the LED at known times and
   prints the offset per camera; put the value in `ground.toml`.
 
 First test with a laptop webcam and one LED: `uv run python tools/led_view.py 0`. Raise the

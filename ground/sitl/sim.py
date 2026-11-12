@@ -18,6 +18,7 @@ so a policy that survives here is not just being tested on its training distribu
 """
 
 import ctypes
+import os
 import subprocess
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -50,9 +51,13 @@ def _load_lib():
     deps = [src, REPO / "ocean/drone/physics.h", REPO / "ocean/drone/dronelib.h"]
     lib = HERE / "build" / "libplant.so"
     if not lib.exists() or lib.stat().st_mtime < max(d.stat().st_mtime for d in deps):
+        # Build to a private name, then rename: parallel workers never load a half-written
+        # library (sitl_eval also builds once before starting its pool).
         lib.parent.mkdir(exist_ok=True)
+        tmp = lib.with_name(f"libplant.{os.getpid()}.so")
         subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-w", f"-I{REPO / 'ocean/drone'}",
-                        str(src), "-lm", "-o", str(lib)], check=True)
+                        str(src), "-lm", "-o", str(tmp)], check=True)
+        os.replace(tmp, lib)
     so = ctypes.CDLL(str(lib))
     f, i, u, p = ctypes.c_float, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p
     fp = ctypes.POINTER(ctypes.c_float)
@@ -126,7 +131,8 @@ class Reality:
     # 0 = no I-term (what the policies trained with). iterm_relax (RP, setpoint) at relax_hz.
     ki_ratio: float = 0.0
     relax_hz: float = 15.0
-    airmode_start: float = 0.25      # I-term held at zero until the throttle first passes this
+    airmode_start: float = 0.25      # airmode activates when the throttle first passes this;
+    min_check: float = 0.05          # before that the I-term is zeroed while throttle < this
     rate_scale: float = 1.0          # actual deg/s per stick vs the configured linear rates
     rc_smoothing_tau: float = 0.010  # s, first-order setpoint smoothing in the FC
     # thrust: thrust/(m g) = sag * (u / hover_true) ** gamma_true, hover_true = cfg * (1 + err)
@@ -160,7 +166,9 @@ class Reality:
     led_gain: float = 2.5            # LED brightness at 3 m on its axis, x full scale
     led_half_angle_deg: float = 60.0 # LED axis = body up; brightness halves at this angle
     bg_noise: float = 2.0            # grey levels
-    floor_reflect: float = 0.0       # floor reflection brightness (0 = matte floor)
+    floor_reflect: float = 0.0       # floor reflection brightness (0 = matte floor). With the
+                                     # LEDs facing up nothing reaches a camera above the floor
+                                     # (the mirrored LED faces away), unless tilted > ~50 deg
     readout_s: float = 0.0           # rolling shutter: top-to-bottom row time offset
 
     @classmethod
@@ -181,14 +189,15 @@ class Reality:
             aux_slots=7, angle_trim_deg=r.uniform(0.0, 3.0), angle_limit_scale=r.uniform(0.9, 1.1),
             compute_s=r.uniform(0.002, 0.010), width=int(width), fps=float(fps),
             cam_extra_latency_s=r.uniform(0.002, 0.006), noise_px=r.uniform(0.05, 0.3),
-            # Calibration error: 2x what the idealized synthetic calibration gives (that one
-            # keeps the true intrinsics and sees the wand from all cameras at once).
-            dropout=r.uniform(0.0, 0.05), calib_pos_mm=r.uniform(0.0, 6.0),
-            calib_rot_deg=r.uniform(0.0, 0.4), led_err_mm=r.uniform(0.0, 1.5),
+            # Calibration error: above what the idealized synthetic calibration gives (that
+            # one keeps the true intrinsics and sees the wand from all cameras at once), but
+            # within the README's acceptance (reprojection < 0.5 px; 0.25 deg ~ 0.9 px).
+            dropout=r.uniform(0.0, 0.05), calib_pos_mm=r.uniform(0.0, 4.0),
+            calib_rot_deg=r.uniform(0.0, 0.25), led_err_mm=r.uniform(0.0, 1.5),
             # Drawn last so every earlier field keeps its value for a given seed.
             ki_ratio=r.uniform(6.0, 14.0),
-            render=True, psf_sigma=r.uniform(0.6, 1.1), led_gain=r.uniform(1.5, 4.0),
-            led_half_angle_deg=r.uniform(50.0, 70.0), bg_noise=r.uniform(1.0, 4.0),
+            render=True, psf_sigma=r.uniform(0.6, 1.1), led_gain=r.uniform(2.0, 4.0),
+            led_half_angle_deg=r.uniform(60.0, 70.0), bg_noise=r.uniform(1.0, 4.0),
             floor_reflect=float(r.uniform(0.05, 0.3) * (r.random() < 0.5)),
             readout_s=r.uniform(0.0035, 0.005), calib_scale_err=r.normal(0.0, 0.003),
         )
@@ -332,6 +341,21 @@ class RecordingLink:
 
 
 # --- the loop ----------------------------------------------------------------------------
+
+STAND_POLE_R = 0.03     # m
+STAND_LEG_R = 0.40      # m, tripod footprint radius at the floor ...
+STAND_LEG_H = 0.70      # m, ... shrinking to the pole at this height
+
+
+def _hits_stand(p, cam_center, r):
+    """Light stand under a camera: a pole up to the camera plus tripod legs, modelled as a
+    cone from STAND_LEG_R at the floor to the pole at STAND_LEG_H."""
+    if p[2] > cam_center[2]:
+        return False
+    d = np.hypot(p[0] - cam_center[0], p[1] - cam_center[1])
+    legs = STAND_LEG_R * max(0.0, 1.0 - p[2] / STAND_LEG_H)
+    return d < max(STAND_POLE_R, legs) + r
+
 
 def _tilt_deg(q):
     return float(np.degrees(np.arccos(np.clip(quat_to_matrix(q)[2, 2], -1.0, 1.0))))
@@ -486,7 +510,7 @@ def run(reality=None, scenario=None, config=None, checkpoint=None, sim_twr=None,
             airmode_on = False
         elif sm[3] > re.airmode_start:
             airmode_on = True
-        if not airmode_on:
+        if not airmode_on and sm[3] < re.min_check:   # Betaflight: pidResetIterm at low throttle
             plant.reset_iterm()
         u = max(sm[3], 0.0)
         frac = min(t / sc.duration_s, 1.0)
@@ -526,6 +550,11 @@ def run(reality=None, scenario=None, config=None, checkpoint=None, sim_twr=None,
         if not crash and (s[0] < r or s[0] > ROOM[0] - r or s[1] < r or s[1] > ROOM[1] - r
                           or s[2] > ROOM[2] - r):
             crash, crash_reason, crash_t = True, "wall/ceiling", t
+        if not crash and lay.get("stand_obstacles"):
+            for c in cams_true:
+                if _hits_stand(s[0:3], c.center, r):
+                    crash, crash_reason, crash_t = True, "camera stand", t
+                    break
         hist.add(s)
         if crash:
             break
