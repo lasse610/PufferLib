@@ -13,50 +13,61 @@ ExpressLRS to Betaflight; position comes from home-built IR-LED camera tracking.
   randomization, 250M steps. `ground/ground.toml` points at it with `sim_twr = 2.0`.
 - **Ground station** (`ground/`): tracking, policy, CRSF link, safety, scripted take-off and
   landing, blind hold on tracking loss, soft/hard safety box, online hover-throttle
-  calibration. 46 hardware-free tests. Untested on hardware.
+  calibration, disarm on any signal. 51 hardware-free tests. Untested on hardware.
 - **SITL** (`ground/sitl`): the real ground station flying the training physics, with
-  simulated cameras (frame timing, noise, calibration error), ELRS link (packet rate, AUX
-  round-robin) and a virtual Betaflight (true throttle curve, battery sag, ANGLE mode with
-  trim). `uv run python ground/tools/sitl_eval.py --n 128` sweeps random hardware setups.
+  simulated cameras, ELRS link (packet rate, AUX round-robin) and a virtual Betaflight (true
+  throttle curve, battery sag, ANGLE mode with trim, rate I-term with iterm_relax). Cameras
+  are rendered: each LED is a blurred spot (brightness from distance and the LED's emission
+  cone) found by the ground station's own detector, plus floor reflections, rolling
+  shutter, frame timing and calibration error. `uv run python ground/tools/sitl_eval.py
+  --layout stands --cameras 4 --n 128` sweeps random hardware setups.
+- **Reviews** (2026-11-12): three independent reviews (link/Betaflight/ELRS against their
+  sources; tracking, policy parity and SITL; the C sim). Their fixes are in; the biggest
+  was that the old SITL camera model was optimistic (below).
 
-**Planned setup: a "virtual room"**: a 1.6 x 1.6 m flight area inside the bedroom with the
-cameras on 2.2 m stands around it (`ground/README.md`, Cameras; SITL `--layout stands`).
-Shorter cables, closer cameras, and the safety box rather than the walls as the boundary.
-The policy needs no retraining: it never sees absolute position, only the target offset.
+**Planned setup: a "virtual room"**: a 1.6 x 1.6 m flight area inside the bedroom with 4
+cameras on 2.2 m stands around it (`ground/README.md`, Cameras), and the two-rod LED cross
+(`ground/README.md`, LED layout). The policy needs no retraining for it: it never sees
+absolute position, only the target offset.
 
-| SITL, 128 random setups each | crashed | clean landings | within 10 cm | mean error |
-|---|---|---|---|---|
-| whole bedroom, 3 wall cameras, seeds 6000 | 6 | 121 | 51% | 15.0 cm |
-| whole bedroom, 3 wall cameras, seeds 7000 (fresh) | 4 | 123 | 52% | 15.2 cm |
-| virtual room, 3 stand cameras, seeds 6000 | 3 | 125 | 52% | 13.7 cm |
-| virtual room, 3 stand cameras, seeds 7000 (fresh) | 3 | 124 | 53% | 13.8 cm |
-| virtual room, 4 stand cameras, seeds 6000 | 0 | 128 | 53% | 13.8 cm |
-| virtual room, 4 stand cameras, seeds 7000 (fresh) | 1 | 125 | 54% | 13.6 cm |
+| SITL with rendered cameras, M1, 128 random setups | crashed | clean landings | never took off |
+|---|---|---|---|
+| virtual room, 4 cameras, old ~14 cm LED pattern | 11 | 44 | 73 |
+| virtual room, 4 cameras, old pattern x2 (28 cm) | 5 | 122 | 1 |
+| whole room, 3 wall cameras, old pattern x2 | 24 | 88 | 4 |
+| **virtual room, 4 cameras, two-rod cross (~17 cm)**, seeds 7000 | 4 | 121 | 2 |
+| **same, fresh seeds 8000** | 3 | 123 | 2 |
+| virtual room, 3 cameras, two-rod cross | 3 | 117 | 5 |
 
-With 3 cameras the virtual room is as safe as the whole room (the difference is noise) and
-tracks better (half the tracking dropouts on the fresh seeds); the 4th camera is what
-removes most crashes. The remaining failures are tracking dropouts that end in a disarm or
-a drop, and one overshoot above the box where the drone left the cameras' view.
+Policy precision in all flyable rows: ~57% of the time within 10 cm, mean error ~13 cm.
+Earlier numbers in this file's history (0-1 crashes of 128) came from the old camera model,
+which treated LEDs as points that merged only below 1.5 px; real blobs are 2-4 px.
 
 ## Hardware conclusions from SITL
 
 | Choice | Result |
 |---|---|
-| LED spread 1.6x a bare whoop (~14 cm span, e.g. carbon-rod cross) | crashes 10 -> 3 of 32; the bare pattern is a few pixels wide at 3 m and cross-camera matching makes ghost points |
-| 4th camera | 3 -> 0-1 crashes of 128 in the virtual room (table above); worth the ~€10 |
+| LED pattern size | the deciding factor: LEDs closer than ~4 px in an image merge. Two-rod cross ~16/17 cm (README) = old pattern at 28 cm |
+| Wide-angle SMD LEDs, facing up | the emission cone matters at the cameras' ~40-50 deg view angle; 5 mm LEDs are too narrow |
+| Virtual room (cameras close) vs wall cameras | 3-4 vs 24 crashes of 128 with the same LEDs |
+| 4th camera | no clear crash difference (3 vs 4 of 128), fewer failed take-offs (5 vs 2); optional |
 | Camera height and aim | 2.2 m, aimed at 0.6 m: the take-off spot must sit well inside every image |
-| 320x240 @ 187 fps, not 640x480 @ 60 | unsynced cameras at 60 fps rarely give frame pairs within 6 ms: tracking ~40-50% of ticks |
-| PS3 Eye centroid noise | the deciding unknown: tracking on the floor is fine at 0.2 px, ~50% at 0.35 px |
+| 320x240 @ 187 fps, not 640x480 @ 60 | unsynced cameras at 60 fps rarely give frame pairs within 6 ms |
+| Betaflight I-term | the policy (trained without one) flies the same with I/P 6-14 (0-1 crashes of 128, old camera model) |
 
 ## Measure first when the hardware arrives
 
-1. Centroid noise of an LED blob (`ground/tools/led_view.py`) and the camera timestamp
-   offset (`[cameras] stamp_offset_s`, LED blink test).
-2. Mass, thrust curve (`hover_throttle`, `gamma`), motor time constant, inertia; put them in
-   `DRONE_PROFILES[PROFILE_WHOOP75]` and `ground.toml`, retrain M1.
+1. LED blob size and centroid noise (`ground/tools/led_view.py`, auto gain off) and the
+   camera timestamp offset (`ground/tools/stamp_offset.py`).
+2. Mass, thrust curve (`hover_throttle`, `gamma`), motor time constant, inertia (with the LED
+   cross; the profile still has 75 mm geometry); put them in
+   `DRONE_PROFILES[PROFILE_WHOOP75]` and `ground.toml`, retrain M1 (consider randomizing the
+   rate loop's I gain then).
 3. End-to-end delay; set the training delay range to cover it with margin (the policy
    degrades past ~50 ms total, sim stress test).
-4. Betaflight `get angle_limit` -> `[mapping] bf_angle_limit_deg`; bench tests A-C (README).
+4. Betaflight: accelerometer calibration, `angle_limit` (4.5+) or `level_limit` (4.4) ->
+   `[mapping] bf_angle_limit_deg`, failsafe (`rxfail` AUX1); bench tests A-C (README),
+   including pulling the USB-UART.
 
 ## What SITL taught (each fixed and kept)
 
@@ -93,6 +104,9 @@ a drop, and one overshoot above the box where the drone left the cameras' view.
 - Body rate in the observation comes from differentiating tracked attitude (~0.5-1 rad/s
   error); the FC gyro would be better if ELRS telemetry is fast enough.
 - The sim has no ground effect or prop wash; SITL's floor contact is crude.
+- Not modelled in SITL: the frame/props hiding an LED (only the emission cone is), other IR
+  sources, furniture inside the hard box. The tracker does not correct rolling shutter
+  (SITL renders it; ~4 mm at 1 m/s).
 
 ## Gotchas
 
