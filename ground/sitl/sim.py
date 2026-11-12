@@ -172,11 +172,12 @@ class Scenario:
     hover_s: float = 4.0             # first target held this long before waypoints start
     waypoint_every_s: float = 3.0
     waypoint_step_m: float = 0.8     # the policy trained on moves of up to 1 m
-    # Waypoints stay well inside the training range (0.5 m from walls, z 0.5-2.0) and the
-    # safety box in ground.toml.
-    wp_lo: tuple = (0.8, 0.8, 0.6)
-    wp_hi: tuple = (2.2, 2.7, 1.5)
     start_xy_jitter_m: float = 0.3
+    # Camera layout (tracking/synth.py LAYOUTS). It sets the cameras, the safety box, hard
+    # margin and target (replacing ground.toml's), and the waypoint range: inside the
+    # policy's training range (0.5 m from walls, z 0.5-2.0) and well inside the box.
+    layout: str = "walls"
+    cameras: int = 3
 
 
 # --- cameras -----------------------------------------------------------------------------
@@ -275,6 +276,11 @@ def run(reality=None, scenario=None, config=None, checkpoint=None, sim_twr=None,
         cfg["mapping"]["sim_twr"] = float(sim_twr)
     rng = np.random.default_rng(re.seed)
     m = cfg["mapping"]
+    lay = synth.LAYOUTS[sc.layout]
+    cfg["safety"]["box_min"], cfg["safety"]["box_max"] = list(lay["box"][0]), list(lay["box"][1])
+    cfg["safety"]["box_hard_margin"] = lay["hard_margin"]
+    cfg["target"]["position"] = list(lay["target"])
+    centre_xy = 0.5 * (np.array(lay["box"][0][:2]) + np.array(lay["box"][1][:2]))
     max_rate = m["sim_max_rate"]
 
     # Rate gains for the plant's rate loop: the training defaults (drone.h) times the
@@ -284,12 +290,12 @@ def run(reality=None, scenario=None, config=None, checkpoint=None, sim_twr=None,
     dt, plant_twr = plant.dt, plant.twr
     yaw = rng.uniform(-np.pi, np.pi)
     start = np.zeros(17)
-    start[0:2] = np.array([ROOM[0] / 2, ROOM[1] / 2]) + rng.uniform(-1, 1, 2) * sc.start_xy_jitter_m
+    start[0:2] = centre_xy + rng.uniform(-1, 1, 2) * sc.start_xy_jitter_m
     start[6:10] = [np.cos(yaw / 2), 0.0, 0.0, np.sin(yaw / 2)]
     plant.set_state(start)
 
     size = (re.width, re.width * 3 // 4)
-    cams_true = synth.room_cameras(3, seed=re.seed, size=size)
+    cams_true = synth.room_cameras(sc.cameras, seed=re.seed, size=size, layout=sc.layout)
     cams_cal = [_perturb_camera(c, rng, re.calib_pos_mm, re.calib_rot_deg) for c in cams_true]
     layout_cfg = np.array(cfg["leds"]["layout"])
     layout_true = layout_cfg + 1e-3 * re.led_err_mm * rng.normal(0, 1, layout_cfg.shape) / np.sqrt(3)
@@ -311,7 +317,7 @@ def run(reality=None, scenario=None, config=None, checkpoint=None, sim_twr=None,
     gs = GroundStation(cfg, cams_cal, source, link, policy, log=log)
 
     # Waypoints: hold the first target, then moves of up to waypoint_step_m.
-    lo, hi = np.array(sc.wp_lo), np.array(sc.wp_hi)
+    lo, hi = (np.array(b, float) for b in lay["waypoints"])
     targets = [(0.0, np.clip(np.array(cfg["target"]["position"], float), lo, hi))]
     tw = sc.arm_at_s + sc.hover_s
     while tw < sc.land_at_s:
@@ -445,6 +451,7 @@ def run(reality=None, scenario=None, config=None, checkpoint=None, sim_twr=None,
 def _metrics(samples, logs, crash, crash_reason, crash_t, re, sc):
     handover = next((t for t, msg in logs if "handover" in msg), None)
     blind = sum(msg.startswith("SAFETY") and "blind hold" in msg for _, msg in logs)
+    box_exits = sum("outside safety box" in msg for _, msg in logs)
     disarms = [msg for _, msg in logs if "-> disarmed" in msg or "-> killed" in msg]
     landed = any("landed" in msg for _, msg in logs)
     policy_samples = [s for s in samples if s[4] == "policy" and s[5] != "blind"]
@@ -460,6 +467,7 @@ def _metrics(samples, logs, crash, crash_reason, crash_t, re, sc):
         "handover_t": handover, "landed": landed and not crash,
         "disarms": disarms,
         "blind_events": blind,
+        "box_exits": box_exits,
         "err_mean_m": float(np.nanmean(err)), "err_p95_m": float(np.nanpercentile(err, 95)),
         "near10_frac": float(np.mean(err < 0.10)) if fly else 0.0,
         "tilt_max_deg": float(np.nanmax(tilt)),

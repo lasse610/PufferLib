@@ -21,7 +21,10 @@ max_omega = 35.0    # whoop profile
 [target]
 # Hover target, world frame (m), z up, floor z = 0. The policy trained on targets at least
 # 0.5 m from walls, floor and ceiling (z 0.5-2.0 m); run.py warns otherwise.
-position = [1.5, 1.75, 1.0]
+# Values here are for the "virtual room" (tracking/synth.py LAYOUTS["stands"]): a
+# 1.6 x 1.6 m flight area in the bedroom, world origin at the floor corner the calibration
+# used (README, Calibration step 5). Measure where your area is and move box and target.
+position = [1.5, 1.4, 1.0]
 
 [flight]
 # See flight.py: scripted phases hold a vertical speed from tracking, zero body rates.
@@ -84,10 +87,11 @@ range = 0.4
 space = "stick"
 
 [safety]
-box_min = [0.3, 0.3, -0.1]
-box_max = [2.7, 3.2, 2.0]
-box_hard_margin = 0.15  # leaving the box -> scripted landing; this far beyond -> disarm.
-                        # Keep it smaller than the box's clearance from the walls.
+box_min = [0.7, 0.6, -0.1]   # virtual room; whole-bedroom walls layout: [0.3, 0.3, -0.1]
+box_max = [2.3, 2.2, 1.7]    #                                         [2.7, 3.2, 2.0]
+box_hard_margin = 0.4   # leaving the box -> scripted landing; this far beyond -> disarm.
+                        # Keep it smaller than the box's clearance from walls and furniture
+                        # (walls layout: 0.15).
 tracking_timeout_s = 0.1
 arm_hold_s = 0.5
 blind_timeout_s = 4.0   # tracking lost in flight: ANGLE-mode hold / slow descent, then disarm

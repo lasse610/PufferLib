@@ -158,3 +158,24 @@ def test_end_to_end_flight_accuracy(calibrated):
     assert summary["pos_mm"] < 6 and np.percentile(f["pos_mm"], 95) < 15
     assert summary["att_deg"] < 4 and np.percentile(f["att_deg"], 95) < 10
     assert summary["vel_mps"] < 0.08 and summary["omega_rps"] < 1.0
+
+
+@pytest.mark.parametrize("layout", sorted(synth.LAYOUTS))
+def test_layout_sees_takeoff_and_target(layout):
+    """Each camera layout: the take-off spot (below the target) and the target itself are in
+    view of at least 2 cameras (15 px from the edge) for every placement jitter, and the
+    target and waypoint range sit inside the layout's safety box."""
+    L = synth.LAYOUTS[layout]
+    lo, hi = (np.array(b) for b in L["box"])
+    target = np.array(L["target"])
+    assert np.all(target[:2] >= lo[:2] + 0.2) and np.all(target[:2] <= hi[:2] - 0.2)
+    for b in L["waypoints"]:
+        assert np.all(np.array(b) >= lo) and np.all(np.array(b) <= hi)
+    for seed in range(20):
+        cams = synth.room_cameras(3, seed=seed, layout=layout)
+        for p in (target * [1, 1, 0] + [0, 0, 0.02], target):
+            seen = 0
+            for cam in cams:
+                px, d = cam.project(p[None])
+                seen += bool(d[0] > 0 and 15 <= px[0, 0] < 305 and 15 <= px[0, 1] < 225)
+            assert seen >= 2, (layout, seed, p)

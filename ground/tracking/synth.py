@@ -40,15 +40,43 @@ def ps3eye_intrinsics(rng=None, size=(320, 240), hfov_deg=75.0):
     return K, dist
 
 
-def room_cameras(n=3, seed=0, size=(320, 240)):
+# Camera layouts in the 3 x 3.5 m bedroom (origin at a floor corner). Each comes with the
+# safety box it is meant for ([safety] in ground.toml), the hover target and the range SITL
+# picks waypoints from (0.4-0.5 m inside the box, z 0.6-1.3/1.5).
+#   walls   cameras high on the walls, the whole room is the flight area
+#   stands  a 1.6 x 1.6 m "virtual room" near the laptop's wall: cameras on 2.2 m stands
+#           (two against the near wall, one 0.8 m beyond the box), aimed at 0.6 m so the
+#           take-off spot is well inside every image; the safety box, not the walls, is the
+#           boundary. Cables ~4-6 m. Stands at 2.0 m with the far one 0.45 m out left the
+#           floor at the bottom edge of the far camera: arming failed in 2 of 128 SITL runs.
+LAYOUTS = {
+    "walls": {
+        "centers": [[0.15, 0.15, 2.3], [2.85, 0.20, 2.2], [1.5, 3.35, 2.35], [2.85, 3.3, 2.25]],
+        "aim": [1.5, 1.75, 0.9],
+        "box": ([0.3, 0.3, -0.1], [2.7, 3.2, 2.0]),
+        "hard_margin": 0.15,         # the walls are 0.3 m beyond the box
+        "waypoints": ([0.8, 0.8, 0.6], [2.2, 2.7, 1.5]),
+        "target": [1.5, 1.75, 1.0],
+    },
+    "stands": {
+        "centers": [[0.15, 0.15, 2.2], [2.85, 0.15, 2.2], [1.5, 3.0, 2.2], [0.15, 3.2, 2.2]],
+        "aim": [1.5, 1.4, 0.6],
+        "box": ([0.7, 0.6, -0.1], [2.3, 2.2, 1.7]),
+        "hard_margin": 0.4,          # the real walls are >= 0.6 m beyond the box
+        "waypoints": ([1.1, 1.0, 0.6], [1.9, 1.8, 1.3]),
+        "target": [1.5, 1.4, 1.0],
+    },
+}
+
+
+def room_cameras(n=3, seed=0, size=(320, 240), layout="walls"):
     rng = np.random.default_rng(seed)
-    centers = [
-        [0.15, 0.15, 2.3], [2.85, 0.20, 2.2], [1.5, 3.35, 2.35], [2.85, 3.3, 2.25],
-    ]
+    centers = LAYOUTS[layout]["centers"]
+    aim = np.array(LAYOUTS[layout]["aim"], float)
     cams = []
     for i in range(n):
         c = np.array(centers[i]) + rng.normal(0, 0.05, 3)
-        target = np.array([1.5, 1.75, 0.9]) + rng.normal(0, 0.15, 3)
+        target = aim + rng.normal(0, 0.15, 3)
         K, dist = ps3eye_intrinsics(rng, size)
         R = look_at(c, target)
         cams.append(Camera(f"cam{i}", K, dist, tuple(size), R, -R @ c))

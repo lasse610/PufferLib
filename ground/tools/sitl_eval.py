@@ -4,6 +4,7 @@
     uv run python tools/sitl_eval.py --n 64 --checkpoint ../checkpoints/drone/<run>/<step>.bin
     uv run python tools/sitl_eval.py --ideal              # one flight, perfect hardware, verbose
     uv run python tools/sitl_eval.py --set hover_throttle_err=0.2 --set sag_start=0.8
+    uv run python tools/sitl_eval.py --layout stands      # 1.6 m virtual room, cameras on stands
 
 Prints one row per flight and a summary. --set overrides Reality fields for every flight.
 """
@@ -21,8 +22,8 @@ from sitl.sim import Reality, Scenario, run  # noqa: E402
 
 
 def _one(job):
-    reality, checkpoint, twr, config = job
-    return run(reality, Scenario(), config=config, checkpoint=checkpoint, sim_twr=twr)
+    reality, checkpoint, twr, config, scenario = job
+    return run(reality, scenario, config=config, checkpoint=checkpoint, sim_twr=twr)
 
 
 def main():
@@ -35,6 +36,8 @@ def main():
     ap.add_argument("--ideal", action="store_true")
     ap.add_argument("--cam", choices=["320", "640"], default=None, help="fix the camera mode")
     ap.add_argument("--set", action="append", default=[], help="Reality field=value for all flights")
+    ap.add_argument("--layout", default="walls", help="camera layout (tracking/synth.py LAYOUTS)")
+    ap.add_argument("--cameras", type=int, default=3)
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--json", default=None, help="write all results here")
     args = ap.parse_args()
@@ -44,13 +47,14 @@ def main():
         k, v = kv.split("=")
         over[k] = type(getattr(Reality(), k))(float(v))
     cam = {"320": (320, 187.0), "640": (640, 60.0)}.get(args.cam)
+    scenario = Scenario(layout=args.layout, cameras=args.cameras)
     if args.ideal:
-        r = run(replace(Reality(), **over), Scenario(), config=args.config, checkpoint=args.checkpoint,
+        r = run(replace(Reality(), **over), scenario, config=args.config, checkpoint=args.checkpoint,
                 sim_twr=args.sim_twr, verbose=True)
         print(json.dumps({k: v for k, v in r.items() if k != "reality"}, indent=1, default=str))
         return
-    jobs = [(replace(Reality.random(args.seed0 + i, cam), **over), args.checkpoint, args.sim_twr, args.config)
-            for i in range(args.n)]
+    jobs = [(replace(Reality.random(args.seed0 + i, cam), **over), args.checkpoint, args.sim_twr, args.config,
+             scenario) for i in range(args.n)]
     with Pool(args.jobs) as pool:
         res = pool.map(_one, jobs)
 
@@ -70,7 +74,8 @@ def main():
     landed = sum(r["landed"] for r in res)
     flew = [r for r in res if r["policy_s"] > 10]
     print(f"\n{n} flights: {crashes} crashed, {landed} landed cleanly, "
-          f"{sum(r['handover_t'] is None for r in res)} never handed over")
+          f"{sum(r['handover_t'] is None for r in res)} never handed over, "
+          f"{sum(r['box_exits'] > 0 for r in res)} left the safety box")
     if flew:
         import numpy as np
         print(f"over {len(flew)} flights with >10 s of policy flight: mean error "

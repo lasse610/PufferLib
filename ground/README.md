@@ -40,6 +40,36 @@ The C parity tests need a C compiler (`sudo apt install clang` or gcc); they ski
 
 ### Cameras
 
+**Placement: a "virtual room"** (SITL layout `stands`, `tracking/synth.py`). The flight
+area is a 1.6 x 1.6 m square of the bedroom floor next to the laptop's wall; the safety box
+in `ground.toml`, not the walls, is its boundary, and the real walls stay >= 0.6 m away.
+
+```
+   ┌─────────────── bedroom ───────────────┐
+   │                  [C3]  2.2 m, 0.8 m    │
+   │                         beyond the box │
+   │        ┌──────────────┐                │
+   │        │  flight area │ 1.6 x 1.6 m    │
+   │        │   (safety    │                │
+   │        │     box)     │                │
+   │        └──────────────┘                │
+   │ [C1]        [laptop]             [C2]  │  C1, C2: 2.2 m, against the near wall
+   └────────────────────────────────────────┘
+```
+
+- Cameras 2.2 m high (light stands, a shelf or wardrobe top, or the wall), aimed at about
+  0.6 m above the centre of the area. In `led_view.py` the drone sitting on the take-off spot
+  must be well inside every image, not near the bottom edge: with stands at 2.0 m and the far
+  one only 0.45 m out, the floor sat at the far camera's bottom edge and arming failed in
+  2 of 128 SITL runs.
+- Each camera on its own USB controller (below), its own cable to the laptop, no hubs
+  shared between cameras. Cable runs along the floor: ~4 m to C1/C2 (camera cable + a 3 m
+  passive extension), ~6 m to C3 (camera cable + a 5 m active extension). Passive USB 2.0
+  stops working reliably past ~5 m in total; do not use cheap USB-over-Ethernet extenders
+  (many are USB 1.1).
+- A 4th camera (far corner) removes most remaining tracking dropouts (SITL below).
+- Nothing may move after calibration.
+
 - `v4l2-ctl --list-devices` shows the cameras. Use the stable names under
   `/dev/v4l/by-path/` in `ground.toml`, so the order survives replugging (calibration is per
   camera).

@@ -19,16 +19,32 @@ ExpressLRS to Betaflight; position comes from home-built IR-LED camera tracking.
   round-robin) and a virtual Betaflight (true throttle curve, battery sag, ANGLE mode with
   trim). `uv run python ground/tools/sitl_eval.py --n 128` sweeps random hardware setups.
 
-**SITL result, fresh setups (seeds 6000-6127): 4.7% crashes, 94.5% clean landings, policy
-within 10 cm of its target 51% of the time (mean error 15 cm).** The other 128-setup set
-run with the final code (seeds 4000-4127) gave 3 crashes (2.3%) and 119 clean landings.
+**Planned setup: a "virtual room"**: a 1.6 x 1.6 m flight area inside the bedroom with the
+cameras on 2.2 m stands around it (`ground/README.md`, Cameras; SITL `--layout stands`).
+Shorter cables, closer cameras, and the safety box rather than the walls as the boundary.
+The policy needs no retraining: it never sees absolute position, only the target offset.
+
+| SITL, 128 random setups each | crashed | clean landings | within 10 cm | mean error |
+|---|---|---|---|---|
+| whole bedroom, 3 wall cameras, seeds 6000 | 6 | 121 | 51% | 15.0 cm |
+| whole bedroom, 3 wall cameras, seeds 7000 (fresh) | 4 | 123 | 52% | 15.2 cm |
+| virtual room, 3 stand cameras, seeds 6000 | 3 | 125 | 52% | 13.7 cm |
+| virtual room, 3 stand cameras, seeds 7000 (fresh) | 3 | 124 | 53% | 13.8 cm |
+| virtual room, 4 stand cameras, seeds 6000 | 0 | 128 | 53% | 13.8 cm |
+| virtual room, 4 stand cameras, seeds 7000 (fresh) | 1 | 125 | 54% | 13.6 cm |
+
+With 3 cameras the virtual room is as safe as the whole room (the difference is noise) and
+tracks better (half the tracking dropouts on the fresh seeds); the 4th camera is what
+removes most crashes. The remaining failures are tracking dropouts that end in a disarm or
+a drop, and one overshoot above the box where the drone left the cameras' view.
 
 ## Hardware conclusions from SITL
 
 | Choice | Result |
 |---|---|
 | LED spread 1.6x a bare whoop (~14 cm span, e.g. carbon-rod cross) | crashes 10 -> 3 of 32; the bare pattern is a few pixels wide at 3 m and cross-camera matching makes ghost points |
-| 4th camera | small extra gain (3 -> 1 of 32 with 1.6x LEDs) |
+| 4th camera | 3 -> 0-1 crashes of 128 in the virtual room (table above); worth the ~€10 |
+| Camera height and aim | 2.2 m, aimed at 0.6 m: the take-off spot must sit well inside every image |
 | 320x240 @ 187 fps, not 640x480 @ 60 | unsynced cameras at 60 fps rarely give frame pairs within 6 ms: tracking ~40-50% of ticks |
 | PS3 Eye centroid noise | the deciding unknown: tracking on the floor is fine at 0.2 px, ~50% at 0.35 px |
 
@@ -71,7 +87,9 @@ run with the final code (seeds 4000-4127) gave 3 crashes (2.3%) and 119 clean la
 ## Open problems
 
 - Remaining SITL crashes: ceiling overshoots right after handover with large thrust
-  mismatch, and occasional tracking wrong-locks after long dropouts.
+  mismatch, occasional tracking wrong-locks after long dropouts, and (virtual room) an
+  overshoot above the box top where the cameras lose the drone and the blind hold keeps
+  hover throttle while it is still climbing.
 - Body rate in the observation comes from differentiating tracked attitude (~0.5-1 rad/s
   error); the FC gyro would be better if ELRS telemetry is fast enough.
 - The sim has no ground effect or prop wash; SITL's floor contact is crude.

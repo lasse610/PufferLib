@@ -113,13 +113,14 @@ def test_leaving_safety_box_lands_then_hard_box_disarms(station):
     _, t = run_ticks(station, t, 70, {0: "a"})
     # Sideways at 1 m/s from x = 1.5 (stays in camera view, unlike flying up past the
     # cameras, where tracking loss would trigger the blind hold instead).
-    for _ in range(130):          # past box_max x = 2.7
+    edge, hard = station.safety.cfg.box_max[0], station.safety.cfg.box_hard_margin
+    while station.source.pos[0] < edge + 0.5 * hard:
         station.source.pos = station.source.pos + [0.01, 0, 0]
         ch, t = run_ticks(station, t, 1)
     # Outside the soft box but inside the hard margin: scripted landing, still armed.
     assert armed(ch) and station.flight.phase == "descend" and angle_mode(ch)
     assert any("scripted landing" in m for m in station.logs)
-    for _ in range(40):           # past box_max + box_hard_margin = 2.95
+    while station.source.pos[0] < edge + hard + 0.1:
         station.source.pos = station.source.pos + [0.01, 0, 0]
         ch, t = run_ticks(station, t, 1)
     assert not armed(ch) and "outside safety box" in station.safety.reason
