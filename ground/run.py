@@ -16,6 +16,7 @@ import argparse
 import csv
 import os
 import select
+import signal
 import sys
 import time
 import tomllib
@@ -379,6 +380,17 @@ def main():
     gs = GroundStation(cfg, cams, source, link, policy, log_path=log_path, bench=args.bench)
     print(f"logging to {log_path}\nkeys: a=arm d=disarm SPACE=kill q=quit")
 
+    # Terminal closed, SSH dropped, `kill`, Ctrl-Z, Ctrl-\: raise instead of dying or
+    # suspending, so the except branch below sends disarm. Without this the TX module keeps
+    # transmitting the last frame for ~1 s (ExpressLRS handset timeout) before the receiver
+    # fails over. SIGKILL, a frozen laptop or an unplugged USB-UART cannot be caught: see the
+    # README (Betaflight setup, Failsafe) for the flight-controller side.
+    def on_signal(signum, frame):
+        raise SystemExit(f"signal {signal.Signals(signum).name}")
+
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGTSTP, signal.SIGQUIT):
+        signal.signal(sig, on_signal)
+
     period = 1.0 / RATE_HZ
     start = next_tick = time.monotonic()
     try:
@@ -398,9 +410,12 @@ def main():
                 elif delay < -5 * period:
                     print(f"WARNING: loop {-delay * 1000:.0f} ms behind")
                     next_tick = time.monotonic()
-    except BaseException as e:  # including KeyboardInterrupt: disarm first, then report
+    except BaseException as e:  # including KeyboardInterrupt and signals: disarm, then report
         gs.safety.kill(f"exception: {e!r}")
-        gs.send_disarm()
+        try:
+            gs.send_disarm()
+        except Exception as e2:   # e.g. the USB-UART was unplugged; still re-raise the cause
+            print(f"disarm could not be sent: {e2!r}", file=sys.stderr)
         raise
     else:
         gs.safety.kill("quit")

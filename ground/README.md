@@ -105,8 +105,9 @@ The ground station sends CRSF frames to the TX module the way a radio handset do
   higher rates; 420000 is the receiver-to-flight-controller rate, not the handset rate). Set
   `[crsf] baud` and check that the module's LED/screen shows a connected handset while
   `run.py` runs.
-- Address byte: `0xC8` (sync byte); EdgeTX sends `0xEE` (transmitter address). If the module
-  ignores the frames, set `address = 0xEE` in `ground.toml`.
+- Address byte: `0xC8` (sync byte); EdgeTX sends `0xEE` (transmitter address). ExpressLRS
+  accepts both, so changing it will not help; if the module ignores the frames, check baud,
+  wiring (TX -> CRSF pin through 1 kOhm, common ground) and the module's power.
 - ELRS settings (WiFi web UI or Lua): same binding phrase on TX and receiver, packet rate 250
   or 500 Hz, telemetry ratio off or low, switch mode hybrid or wide (AUX1 is sent with every
   packet in both).
@@ -122,8 +123,15 @@ In Betaflight Configurator (CLI names in brackets):
    scripted take-off and landing, the soft-box recovery and the tracking-loss blind hold;
    the policy flies in ACRO. In ELRS hybrid switch mode AUX2 is sent round-robin, so a mode
    switch reaches the FC a few packets after the sticks; `run.py` centres roll/pitch/yaw for
-   `[link] mode_switch_centre_s` (60 ms) around each switch. Check `get angle_limit` in the
-   CLI and put it in `[mapping] bf_angle_limit_deg` (scripted tilt sticks are scaled by it).
+   `[link] mode_switch_centre_s` (60 ms) around each switch. Put the ANGLE-mode tilt limit in
+   `[mapping] bf_angle_limit_deg` (scripted tilt sticks are scaled by it): CLI
+   `get angle_limit` on Betaflight 4.5+ (default 60), **`get level_limit` on 4.4 and older**
+   (default 55). On 4.4, `get angle_limit` only prints `acro_trainer_angle_limit` (20):
+   that is a different setting, do not use it (tilt would come out 2.75x too large).
+   **Calibrate the accelerometer** (Setup tab, drone on a level surface): with ANGLE on a
+   switch Betaflight refuses to arm until it is calibrated, and the ground station cannot
+   see the refusal (no telemetry); it would just time out the take-off. A tilted calibration
+   also makes ANGLE mode hold a tilt (the hold's integral only covers 1-3 deg).
 3. **Airmode** on (Configuration tab "Permanently enable Airmode", or AIR MODE on AUX1
    together with ARM). The sim's rate loop desaturates like airmode.
 4. **Rates**: type ACTUAL [`rates_type = ACTUAL`]. Roll, pitch, yaw: center sensitivity
@@ -136,8 +144,17 @@ In Betaflight Configurator (CLI names in brackets):
 6. **Feedforward**: the sim's rate loop has no feedforward. Start with feedforward 0
    [`f_roll = 0`, `f_pitch = 0`, `f_yaw = 0`] to stay close to the sim; revisit later.
 7. **Failsafe**: Stage 2 procedure DROP [`failsafe_procedure = DROP`], short guard time
-   (a few tenths of a second). Losing the ground station (program exit, USB unplugged) means
-   the TX module stops sending, the receiver fails over, and the drone drops.
+   [`failsafe_delay = 2`, 0.2 s], and make the arm channel drop to "off" in stage 1:
+   [`rxfail 4 s 1000`] (channel 4 = AUX1; Failsafe tab, "Channel fallback settings", AUX1
+   "Set" 1000). Stage 1 otherwise HOLDS the AUX channels, so the drone stays armed until
+   stage 2.
+   What happens when the ground station is lost: a normal quit, Ctrl-C, Ctrl-Z, a closed
+   terminal or `kill` make `run.py` send disarm first. A crash of the laptop, `kill -9` or an
+   unplugged USB-UART cannot: the ExpressLRS TX module keeps transmitting the **last frame
+   for ~1 s** (its handset timeout), then stops; the receiver declares signal loss ~0.1 s
+   later and the fallback above disarms. Worst case is ~1.1 s of the last command, which can
+   be a full-thrust or fast-rotation command. Keep the first flights low and keep the
+   laptop on mains power. Check this on the bench (C below).
 
 Save, power cycle, and check the Receiver tab before the bench test.
 
@@ -224,14 +241,19 @@ Restart; arm; cover the drone with a box: disarm within ~0.1 s. Restart; arm; ca
 the safety box: AUX2 goes high (scripted landing) and the throttle drops toward the descent
 value; carry it `box_hard_margin` further: disarm. While the scripted landing holds a spot,
 carry the drone 20 cm sideways: in the Receiver tab the roll/pitch sticks should point back
-toward the spot (e.g. drone moved to its right -> roll stick left).
+toward the spot (e.g. drone moved to its right -> roll stick left). Finally, arm and **pull
+the USB-UART out of the laptop**: the motors must stop within ~1.5 s (TX holdover ~1 s +
+receiver timeout + the AUX1 fallback). If they keep spinning, fix the failsafe settings
+before flying.
 
 ## Thrust calibration (MEASURE)
 
 `throttle = hover_throttle * (thrust / weight) ** (1 / gamma)`.
 
 - `hover_throttle`: fly a manual hover (or read the Betaflight blackbox) and take the
-  throttle stick fraction (0..1 over 1000..2000 us).
+  throttle stick fraction (0..1 over 1000..2000 us). Measure `gamma` against the same stick
+  fraction, not the Motors-tab percentage: Betaflight maps `min_check` (1050 us) .. 2000 us
+  to 0-100% throttle, so the model's zero is ~5% off (calibration absorbs it near hover).
 - `gamma`: on a thrust stand, thrust at several throttle values, fit `thrust ~ throttle^gamma`
   near hover.
 - `sim_twr`: thrust-to-weight of the training profile, 3.80 for the whoop profile. If the
