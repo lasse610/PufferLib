@@ -140,6 +140,9 @@ static const DroneProfile DRONE_PROFILES[] = {
     {BASE_MASS, BASE_IXX, BASE_IYY, BASE_IZZ, BASE_ARM_LEN, BASE_K_THRUST, BASE_K_ANG_DAMP,
      BASE_K_DRAG, BASE_B_DRAG, BASE_MAX_RPM, BASE_MAX_VEL, BASE_MAX_OMEGA, BASE_K_MOT},
     // PROFILE_WHOOP75: 75 mm 1S brushless tiny whoop (0802 motors, 40 mm props, ducts).
+    // The planned drone is a 65 mm whoop (Meteor65 Pro class): mass and thrust match it
+    // (BetaFPV: ~23 g dry, thrust/weight ~4), but its arm is ~0.0325 m, not 0.0375, its
+    // motor inertia ~25% lower, and an LED cross adds ~10%. Measure before retraining.
     // ESTIMATES, not measurements: 30 g all-up, ~28 g peak thrust per motor at 45k loaded
     // RPM (thrust/weight ~3.8), inertia from point masses (motors at 26.5 mm per axis plus
     // battery/frame), 30 ms motor time constant, linear drag from the ducts. Replace with

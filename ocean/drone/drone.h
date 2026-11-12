@@ -294,15 +294,23 @@ void reset_agent(DroneEnv* env, int idx) {
 // position/velocity/attitude/gyro noise. Only used when noise is configured.
 static Drone drone_sensed(DroneEnv* env, const Drone* d) {
     Drone s = *d;
-    s.state.pos.x += env->obs_noise_pos * rndn(&env->rng);
-    s.state.pos.y += env->obs_noise_pos * rndn(&env->rng);
-    s.state.pos.z += env->obs_noise_pos * rndn(&env->rng);
-    s.state.vel.x += env->obs_noise_vel * rndn(&env->rng);
-    s.state.vel.y += env->obs_noise_vel * rndn(&env->rng);
-    s.state.vel.z += env->obs_noise_vel * rndn(&env->rng);
-    s.state.omega.x += env->obs_noise_omega * rndn(&env->rng);
-    s.state.omega.y += env->obs_noise_omega * rndn(&env->rng);
-    s.state.omega.z += env->obs_noise_omega * rndn(&env->rng);
+    // Draw only for configured noise: a latency-only setup then leaves the rng stream (and
+    // so every later reset) as without noise.
+    if (env->obs_noise_pos > 0.0f) {
+        s.state.pos.x += env->obs_noise_pos * rndn(&env->rng);
+        s.state.pos.y += env->obs_noise_pos * rndn(&env->rng);
+        s.state.pos.z += env->obs_noise_pos * rndn(&env->rng);
+    }
+    if (env->obs_noise_vel > 0.0f) {
+        s.state.vel.x += env->obs_noise_vel * rndn(&env->rng);
+        s.state.vel.y += env->obs_noise_vel * rndn(&env->rng);
+        s.state.vel.z += env->obs_noise_vel * rndn(&env->rng);
+    }
+    if (env->obs_noise_omega > 0.0f) {
+        s.state.omega.x += env->obs_noise_omega * rndn(&env->rng);
+        s.state.omega.y += env->obs_noise_omega * rndn(&env->rng);
+        s.state.omega.z += env->obs_noise_omega * rndn(&env->rng);
+    }
     if (env->obs_noise_att > 0.0f) {
         Quat dq = {1.0f,
             0.5f * env->obs_noise_att * rndn(&env->rng),
