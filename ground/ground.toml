@@ -33,13 +33,16 @@ min_ratio = 0.6
 speed_gain = 1.0        # thrust ratio per m/s of vertical speed error
 speed_ki = 1.5          # thrust ratio per m of integrated speed error
 takeoff_timeout_s = 3.0
-land_z = 0.5            # key l: the policy first flies to land_z above the spot ...
+land_z = 0.7            # key l: the policy first flies to land_z above the spot ...
 approach_tol_m = 0.10
 approach_speed = 0.2
 approach_timeout_s = 5.0
 descend_speed = 0.3     # ... then a scripted descent at this speed
 land_cut_z = 0.03       # m above the floor height recorded at take-off: disarm
 descend_timeout_s = 5.0
+hold_kp = 2.0           # scripted phases: horizontal hold toward the take-off/landing spot
+hold_kd = 1.5
+max_tilt_deg = 12.0
 
 [mapping]
 sim_max_rate = 10.0     # drone.ini max_rate (rad/s at action +-1)
@@ -55,7 +58,8 @@ ch_pitch = 1
 ch_throttle = 2
 ch_yaw = 3
 ch_arm = 4              # AUX1
-ch_angle = 5            # AUX2 = Betaflight ANGLE mode (blind-hold failsafe)
+ch_angle = 5            # AUX2 = Betaflight ANGLE mode (blind hold + scripted take-off/landing)
+bf_angle_limit_deg = 55.0  # Betaflight angle_limit (default 55): tilt at full stick in ANGLE
 arm_on_us = 2000.0
 arm_off_us = 1000.0
 # Sim body rate (FLU) -> Betaflight stick. See mapping.py and the README bench test.
@@ -63,9 +67,18 @@ roll = { source = 0, sign = 1.0 }
 pitch = { source = 1, sign = 1.0 }
 yaw = { source = 2, sign = -1.0 }
 
+[adapt]
+# Online hover-throttle calibration (run.py): seeded at handover from the take-off climb
+# controller, then follows the policy's average throttle with this time constant, within
+# +-range of [mapping] hover_throttle.
+enabled = true
+tau_s = 3.0
+range = 0.4
+
 [safety]
 box_min = [0.3, 0.3, -0.1]
 box_max = [2.7, 3.2, 2.0]
+box_hard_margin = 0.25  # leaving the box -> scripted landing; this far beyond it -> disarm
 tracking_timeout_s = 0.1
 arm_hold_s = 0.5
 blind_timeout_s = 4.0   # tracking lost in flight: ANGLE-mode hold / slow descent, then disarm

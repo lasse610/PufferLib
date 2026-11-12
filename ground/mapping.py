@@ -53,7 +53,8 @@ class MappingConfig:
     ch_arm: int = 4                # AUX1
     arm_on_us: float = 2000.0
     arm_off_us: float = 1000.0
-    ch_angle: int = 5              # AUX2: Betaflight ANGLE mode (self-levelling failsafe)
+    ch_angle: int = 5              # AUX2: Betaflight ANGLE mode (failsafe + scripted phases)
+    bf_angle_limit_deg: float = 55.0  # Betaflight angle_limit: tilt at full stick in ANGLE
 
     @classmethod
     def from_dict(cls, d):

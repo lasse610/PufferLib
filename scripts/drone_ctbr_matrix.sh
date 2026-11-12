@@ -54,6 +54,12 @@ for name in "$@"; do
         H2) args="$ROOM $HEAVY --train.total_timesteps=400000000 --base.checkpoint_interval=25" ;;
         H3) args="$ROOM $HEAVY --train.total_timesteps=400000000 --train.clip_coef=0.15 --base.checkpoint_interval=25" ;;
         M1) args="$ROOM $MODERATE --train.total_timesteps=250000000 --base.checkpoint_interval=25" ;;
+        # Stability: every long run so far learned the task, then collapsed after the
+        # action log-std shrank (entropy ~ -9). drone.ini ent_coef is 1.3e-4.
+        S1) args="$ROOM $MODERATE --train.total_timesteps=500000000 --train.ent_coef=0.002 --base.checkpoint_interval=25" ;;
+        S2) args="$ROOM $HEAVY --train.total_timesteps=500000000 --train.ent_coef=0.002 --base.checkpoint_interval=25" ;;
+        S3) args="$ROOM $HEAVY --train.total_timesteps=500000000 --train.ent_coef=0.005 --base.checkpoint_interval=25" ;;
+        S4) args="$ROOM $MODERATE --train.total_timesteps=500000000 --base.checkpoint_interval=25" ;;
         R5) args="--env.hover_frac=0.5 --env.race_frac=0 --env.room_frac=0.5 --env.drone_profile=1 --env.action_mode=1 $REAL --train.total_timesteps=1000000000" ;;
         *) echo "unknown config $name" >&2; exit 1 ;;
     esac

@@ -7,8 +7,10 @@ States:
     armed     policy in control.
     killed    latched until restart: kill key or an exception. Sends disarm forever.
 
-Auto-disarm (back to disarmed, operator must re-arm explicitly): position outside the safety
-box, or tracking older than tracking_timeout_s while on the ground or taking off.
+Auto-disarm (back to disarmed, operator must re-arm explicitly): position outside the hard
+box (safety box + box_hard_margin), or tracking older than tracking_timeout_s while on the
+ground or taking off. Leaving the (soft) safety box only sets `box_exit`: the ground station
+then lands the drone with the scripted descent, which beats dropping it from up to 2 m.
 
 Tracking loss in flight does not cut the motors (a whoop dropping from 1 m hits the floor at
 ~4.5 m/s). Instead `blind` is set and the ground station holds the drone in Betaflight ANGLE
@@ -25,6 +27,7 @@ import numpy as np
 class SafetyConfig:
     box_min: tuple = (0.3, 0.3, -0.1)   # world frame, m
     box_max: tuple = (2.7, 3.2, 2.0)
+    box_hard_margin: float = 0.25        # m beyond the box: disarm
     tracking_timeout_s: float = 0.1
     arm_hold_s: float = 0.5
     blind_timeout_s: float = 4.0
@@ -39,6 +42,7 @@ class Safety:
         self.arm_time = None
         self.blind = False
         self.blind_since = None
+        self.box_exit = False
 
     @property
     def arm_switch(self):
@@ -48,9 +52,10 @@ class Safety:
     def policy_active(self):
         return self.state == "armed"
 
-    def in_box(self, pos):
+    def in_box(self, pos, margin=0.0):
         p = np.asarray(pos, dtype=float)
-        return bool(np.all(p >= self.cfg.box_min) and np.all(p <= self.cfg.box_max))
+        return bool(np.all(p >= np.asarray(self.cfg.box_min) - margin)
+                    and np.all(p <= np.asarray(self.cfg.box_max) + margin))
 
     def _set(self, state, reason):
         if state != self.state:
@@ -66,6 +71,8 @@ class Safety:
             self.log(f"SAFETY arm refused: state is {self.state}")
             return False
         problem = self._problem(track_age, pos)
+        if problem is None and not self.in_box(pos):
+            problem = f"outside safety box at {np.round(pos, 2).tolist()}"
         if problem:
             self.log(f"SAFETY arm refused: {problem}")
             return False
@@ -80,11 +87,16 @@ class Safety:
     def _problem(self, track_age, pos):
         if track_age is None or pos is None or track_age > self.cfg.tracking_timeout_s:
             return "tracking lost" if track_age is None else f"tracking stale ({track_age * 1000:.0f} ms)"
-        if not self.in_box(pos):
+        if not self.in_box(pos, self.cfg.box_hard_margin):
             return f"outside safety box at {np.round(pos, 2).tolist()}"
         return None
 
     def update(self, now, track_age, pos, in_flight=False):
+        self.box_exit = (pos is not None and track_age is not None
+                         and track_age <= self.cfg.tracking_timeout_s and not self.in_box(pos))
+        return self._update(now, track_age, pos, in_flight)
+
+    def _update(self, now, track_age, pos, in_flight=False):
         """Call every tick. Returns True on the tick arming completes (start the take-off).
         in_flight: the drone is airborne under the policy, so tracking loss means a blind
         hold rather than an immediate disarm."""

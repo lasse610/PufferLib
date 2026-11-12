@@ -133,7 +133,17 @@ class GroundStation:
                 and np.all(self.target[:2] <= hi[:2] - 0.2)):
             log(f"WARNING: target {self.target.tolist()} is outside what the policy trained on "
                 "(z 0.5-2.0 m, 0.5 m from walls)")
-        self.hover_est = self.mapping.hover_throttle  # learned in flight, used by the blind hold
+        # Hover throttle: configured (thrust stand / manual hover), then adapted in flight.
+        # Battery sag alone moves the real hover throttle by ~30% over a pack; if the mapping
+        # keeps the configured value the policy has to hold a large constant collective
+        # offset, outside its training range (SITL: overshoots into the ceiling). The
+        # adapted value also drives the blind hold.
+        ad = cfg.get("adapt", {})
+        self.adapt_on = bool(ad.get("enabled", True))
+        self.adapt_tau_s = float(ad.get("tau_s", 3.0))
+        self.adapt_range = float(ad.get("range", 0.4))
+        self.hover_cfg = self.mapping.hover_throttle
+        self.hover_est = self.mapping.hover_throttle
         self.was_blind = False
         self.blind_u = self.hover_est
         self.track_since = None   # start of the current run of fresh tracking (resume gate)
@@ -181,7 +191,10 @@ class GroundStation:
             self.track_since = now
         in_flight = self.flight.phase in ("policy", "approach", "descend")
         if self.safety.update(now, age, pos, in_flight=in_flight):
-            self.flight.start(now, pos[2])  # arm hold done: scripted take-off first
+            self.flight.start(now, pos)  # arm hold done: scripted take-off first
+        if self.safety.box_exit and self.safety.policy_active and self.flight.recover(
+                now, pos, self.safety.cfg.box_min, self.safety.cfg.box_max):
+            self.log(f"FLIGHT outside safety box at {np.round(pos, 2).tolist()}: scripted landing")
         if not self.safety.policy_active:
             self.flight.stop()
         action = np.zeros(4)
@@ -214,24 +227,38 @@ class GroundStation:
                 if self.flight.phase in ("policy", "approach"):
                     self.policy.reset()  # resume from an unknown state: fresh episode
                     self.log("FLIGHT policy resumes after blind hold")
-            scripted, event = self.flight.step(now, p, v)
+            scripted, event = self.flight.step(now, p, v, q)
             if event == "handover":
                 self.policy.reset()  # episode start, like a sim reset at handover height
-                self.log(f"FLIGHT handover to policy at z={p[2]:.2f} m")
+                if self.adapt_on:
+                    # The climb controller's integral already measured the thrust error.
+                    ratio = max(1.0 + self.flight.cfg.speed_ki * self.flight.iz, 0.3)
+                    self._set_hover(self.mapping.hover_throttle * ratio ** (1.0 / m.gamma))
+                self.log(f"FLIGHT handover to policy at z={p[2]:.2f} m, hover throttle "
+                         f"{m.hover_throttle:.3f} (configured {self.hover_cfg:.3f})")
             elif event is not None and event.startswith("disarm:"):
                 self.safety.request_disarm(event[len("disarm:"):])
             if scripted is not None:
-                action = scripted
+                # Scripted phases fly in ANGLE mode: throttle from the collective, sticks are
+                # tilt setpoints (Betaflight: full stick = angle_limit).
+                action = np.array([scripted.a0, 0.0, 0.0, 0.0])
+                thr = action_to_sticks(action, m)[3]
+                lim = np.radians(m.bf_angle_limit_deg)
+                ch = channels_us((scripted.roll / lim, scripted.pitch / lim, 0.0, thr),
+                                 self.safety.arm_switch, m, angle=True)
             else:
                 target = self.flight.target_override
                 target = self.target if target is None else target
                 obs = build_observation(p, v, q, w, target, max_vel=self.cfg["sim"]["max_vel"],
                                         max_omega=self.cfg["sim"]["max_omega"])
                 action, _ = self.policy.step(obs)
-            sticks = action_to_sticks(action, m)
-            if scripted is None:  # policy flying: track the throttle that holds altitude
-                self.hover_est += 0.005 * (sticks[3] - self.hover_est)  # ~2 s time constant
-            ch = channels_us(sticks, self.safety.arm_switch, m)
+                sticks = action_to_sticks(action, m)
+                # Policy flying: on average its throttle holds altitude. Track it slowly and
+                # move the mapping's hover throttle along, so its collective stays near 0.
+                self.hover_est += (0.01 / self.adapt_tau_s) * (sticks[3] - self.hover_est)
+                if self.adapt_on:
+                    self._set_hover(self.hover_est)
+                ch = channels_us(sticks, self.safety.arm_switch, m)
         elif self.safety.arm_switch:
             ch = channels_us(None, True, m)  # arming: switch high, zero throttle
         else:
@@ -245,6 +272,11 @@ class GroundStation:
             row += [int(round(ch[i])) for i in (m.ch_roll, m.ch_pitch, m.ch_throttle, m.ch_yaw, m.ch_arm)]
             self.csv.writerow(row)
         return ch
+
+    def _set_hover(self, u):
+        lo, hi = self.hover_cfg * (1.0 - self.adapt_range), self.hover_cfg * (1.0 + self.adapt_range)
+        self.mapping.hover_throttle = float(np.clip(u, lo, hi))
+        self.hover_est = self.mapping.hover_throttle
 
     def send_disarm(self, seconds=0.5):
         """Keep sending disarm for a while so the TX module surely transmits it."""

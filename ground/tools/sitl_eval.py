@@ -21,8 +21,8 @@ from sitl.sim import Reality, Scenario, run  # noqa: E402
 
 
 def _one(job):
-    reality, checkpoint, twr = job
-    return run(reality, Scenario(), checkpoint=checkpoint, sim_twr=twr)
+    reality, checkpoint, twr, config = job
+    return run(reality, Scenario(), config=config, checkpoint=checkpoint, sim_twr=twr)
 
 
 def main():
@@ -30,6 +30,7 @@ def main():
     ap.add_argument("--n", type=int, default=24)
     ap.add_argument("--seed0", type=int, default=1000)
     ap.add_argument("--checkpoint", default=None)
+    ap.add_argument("--config", default=None, help="ground.toml variant (relative paths resolve from it)")
     ap.add_argument("--sim-twr", type=float, default=None, help="policy's training thrust cap (g)")
     ap.add_argument("--ideal", action="store_true")
     ap.add_argument("--cam", choices=["320", "640"], default=None, help="fix the camera mode")
@@ -44,11 +45,11 @@ def main():
         over[k] = type(getattr(Reality(), k))(float(v))
     cam = {"320": (320, 187.0), "640": (640, 60.0)}.get(args.cam)
     if args.ideal:
-        r = run(replace(Reality(), **over), Scenario(), checkpoint=args.checkpoint, sim_twr=args.sim_twr,
-                verbose=True)
+        r = run(replace(Reality(), **over), Scenario(), config=args.config, checkpoint=args.checkpoint,
+                sim_twr=args.sim_twr, verbose=True)
         print(json.dumps({k: v for k, v in r.items() if k != "reality"}, indent=1, default=str))
         return
-    jobs = [(replace(Reality.random(args.seed0 + i, cam), **over), args.checkpoint, args.sim_twr)
+    jobs = [(replace(Reality.random(args.seed0 + i, cam), **over), args.checkpoint, args.sim_twr, args.config)
             for i in range(args.n)]
     with Pool(args.jobs) as pool:
         res = pool.map(_one, jobs)

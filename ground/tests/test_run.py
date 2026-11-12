@@ -108,14 +108,20 @@ def test_tracking_loss_during_takeoff_disarms():
     assert not armed(ch) and gs.safety.state == "disarmed"
 
 
-def test_leaving_safety_box_disarms(station):
+def test_leaving_safety_box_lands_then_hard_box_disarms(station):
     _, t = run_ticks(station, 10.0, 20)
     _, t = run_ticks(station, t, 70, {0: "a"})
-    for _ in range(150):  # climb at 1 m/s past box_max z = 2.0
-        station.source.pos = station.source.pos + [0, 0, 0.01]
+    # Sideways at 1 m/s from x = 1.5 (stays in camera view, unlike flying up past the
+    # cameras, where tracking loss would trigger the blind hold instead).
+    for _ in range(130):          # past box_max x = 2.7
+        station.source.pos = station.source.pos + [0.01, 0, 0]
         ch, t = run_ticks(station, t, 1)
-        if station.source.pos[2] < 1.95:
-            assert armed(ch)
+    # Outside the soft box but inside the hard margin: scripted landing, still armed.
+    assert armed(ch) and station.flight.phase == "descend" and angle_mode(ch)
+    assert any("scripted landing" in m for m in station.logs)
+    for _ in range(40):           # past box_max + box_hard_margin = 2.95
+        station.source.pos = station.source.pos + [0.01, 0, 0]
+        ch, t = run_ticks(station, t, 1)
     assert not armed(ch) and "outside safety box" in station.safety.reason
 
 
@@ -169,7 +175,7 @@ def test_landing_approach_then_descend(station):
     ch, t = run_ticks(station, t, 60)
     ch, t = run_ticks(station, t, 1, {0: "l"})
     assert station.flight.phase == "approach" and armed(ch)
-    assert abs(station.flight.target_override[2] - 0.5) < 1e-9
+    assert abs(station.flight.target_override[2] - 0.7) < 1e-9
     ch, t = run_ticks(station, t, 510)               # approach timeout 5 s
     assert station.flight.phase == "descend" and armed(ch)
     ch, t = run_ticks(station, t, 510)               # descend timeout 5 s

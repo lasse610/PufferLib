@@ -395,10 +395,15 @@ def run(reality=None, scenario=None, config=None, checkpoint=None, sim_twr=None,
         # Physical truth (see mapping.py): roll high = +wx, pitch high = +wy, yaw high = -wz.
         w = np.array([sm[0], sm[1], -sm[2]]) * rate
         if fc_ch is not None and fc_ch[ch_angle] > 1500:
-            # ANGLE mode with centred sticks: rotate body z back to world z.
-            up_body = quat_to_matrix(hist.states[-1][6:10]).T @ np.array([0.0, 0.0, 1.0])
-            err = np.cross([0.0, 0.0, 1.0], up_body)      # body-frame rotation axis * sin(tilt)
-            w[0], w[1] = angle_gain * err[0], angle_gain * err[1]
+            # ANGLE mode: roll/pitch sticks are attitude setpoints (full stick = angle limit),
+            # yaw stick stays a rate. Euler ZYX in the FLU body frame: +roll = roll right,
+            # +pitch = nose down.
+            R = quat_to_matrix(hist.states[-1][6:10])
+            pitch = -np.arcsin(np.clip(R[2, 0], -1.0, 1.0))
+            roll = np.arctan2(R[2, 1], R[2, 2])
+            lim = np.radians(m.get("bf_angle_limit_deg", 55.0))
+            w[0] = angle_gain * (sm[0] * lim - roll)
+            w[1] = angle_gain * (sm[1] * lim - pitch)
         plant.step([ratio_to_a0(ratio, plant_twr), *(w / max_rate)], armed)
 
         # Floor, walls, ceiling.
