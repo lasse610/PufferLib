@@ -206,6 +206,35 @@ Measure the LED positions in the drone's body frame: **x towards the nose, y to 
 z up** (FLU, the sim's body frame), origin at the flight controller centre, metres. Put them in
 `[leds] layout`.
 
+**Design** (SITL-tested, see `ground.toml`): two light carbon rods (1-1.5 mm) crossing at the
+flight-controller centre at about 67 deg, glued on top of the frame:
+
+```
+   seen from above, nose up (the drone's left is the left of the page)
+
+                 nose (+x)
+                    *  LED 87 mm forward
+                    |          *  LED 89 mm right-front (10 mm up)
+                    |        /
+                    |      /     rod A: ~16 cm, 67 deg from rod B
+                    |    /
+                    |  /
+                    X  flight controller centre
+                  / |
+                /   |
+   LED 65 mm  *     |            rod B: nose-tail, ~17 cm
+   left-rear        |
+                    *  LED 80 mm back
+```
+
+(The sketch is not to scale; the numbers are.) The pattern is deliberately irregular: the
+tracker tells the LEDs apart by their six pair distances. Size matters most: two LEDs closer
+than ~4 px in an image merge into one blob (2-4 px blobs at 320x240), and the earlier ~14 cm
+pattern never got stable tracking in most simulated flights. Wide-angle SMD LEDs (120-140
+deg viewing angle) facing up; 5 mm LEDs are too narrow. Build it roughly as drawn, then
+measure the real positions and put them in `[leds] layout`. The rods add ~1.5-2 g and ~10%
+roll/pitch/yaw inertia: measure the finished drone (Thrust calibration section).
+
 Labeling which triangulated point is which LED depends on the six pair distances being
 different. With ~3 mm triangulation noise (320x240), keep every two pair distances at least
 8 mm apart; `run.py` warns otherwise (`tracking.pose.layout_separation`). Mounting one LED

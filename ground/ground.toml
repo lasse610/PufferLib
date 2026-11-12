@@ -151,13 +151,16 @@ max_gap_s = 0.1
 [leds]
 # Body frame FLU (x nose, y left, z up), metres, origin = flight controller centre.
 # Measure on the real drone. Keep pair-distance differences >= 8 mm (run.py warns).
-# 1.6x the spread of a bare 65 mm whoop (max span ~14 cm): LEDs on a light carbon-rod cross
-# or extended mounts. In SITL (32 random setups, 3 cameras) this cut crashes from 10 to 3
-# and blind holds from 5 to 1; the bare-frame pattern is only a few pixels wide at 3 m and
-# cross-camera matching produces ghost points. A 4th camera brought crashes to 1.
+# Two carbon rods crossing at the flight controller centre at 67 deg (README, LED layout):
+#   rod A, ~16 cm: LEDs 65 mm to the left-rear and 89 mm to the right-front (that one 10 mm up)
+#   rod B, ~17 cm, along the nose-tail axis: LEDs 87 mm forward and 80 mm back
+# Chosen by search for the largest LED spacing in the camera images (SITL with rendered
+# blobs: close LEDs merge into one blob). SITL, virtual room, 4 cameras, fresh seeds:
+# 3/128 crashes, like the old pattern scaled to 28 cm; the old ~14 cm pattern never took off
+# in 73/128 flights. The values below are the design; replace them with measured ones.
 layout = [
-    [0.0048, 0.0512, 0.0112],
-    [-0.0512, -0.0544, 0.0080],
-    [0.0464, -0.0256, 0.0080],
-    [0.0496, 0.0400, 0.0272],
+    [-0.021, 0.062, 0.000],
+    [0.029, -0.084, 0.010],
+    [-0.080, 0.006, 0.000],
+    [0.087, -0.007, 0.000],
 ]

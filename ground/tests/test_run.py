@@ -169,8 +169,10 @@ def test_takeoff_timeout_disarms_on_the_floor():
 
 
 def test_landing_approach_then_descend(station):
-    # Synthetic drone stays at 0.8 m: the policy approach (target 0.5 m) never converges,
-    # so after approach_timeout_s the scripted descent starts, then times out -> disarm.
+    # Synthetic drone stays at 0.95 m: the policy approach (to land_z = 0.7 m, tolerance
+    # 0.1 m) never converges, so after approach_timeout_s the scripted descent starts, then
+    # times out -> disarm. (At 0.8 m the drone sat right at the tolerance: flaky.)
+    station.source.pos = np.array([1.5, 1.75, 0.95])
     ch, t = run_ticks(station, 10.0, 20)
     ch, t = run_ticks(station, t, 1, {0: "a"})
     ch, t = run_ticks(station, t, 60)
@@ -179,7 +181,12 @@ def test_landing_approach_then_descend(station):
     assert abs(station.flight.target_override[2] - 0.7) < 1e-9
     ch, t = run_ticks(station, t, 510)               # approach timeout 5 s
     assert station.flight.phase == "descend" and armed(ch)
-    ch, t = run_ticks(station, t, 510)               # descend timeout 5 s
+    # Descent deadline: 5 s + 2 x the expected descent time from this height (~10.7 s).
+    wait = station.flight.descend_deadline - t
+    assert 10.0 < wait < 11.5
+    ch, t = run_ticks(station, t, int(wait / 0.01) - 10)
+    assert station.flight.phase == "descend" and armed(ch)
+    ch, t = run_ticks(station, t, 20)
     assert station.safety.state == "disarmed" and not armed(ch)
     assert any("descend timeout" in m for m in station.logs)
 
