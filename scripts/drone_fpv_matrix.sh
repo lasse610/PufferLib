@@ -4,6 +4,9 @@
 set -euo pipefail
 if [ -z "${FPV_PRINT_ARGS:-}" ]; then
     . scripts/aalto_puffer_env.sh
+    if [ -n "${FPV_NVCC_FLAGS:-}" ]; then
+        export NVCC_EXTRA="${NVCC_EXTRA:-} ${FPV_NVCC_FLAGS}"
+    fi
     bash build.sh drone puffer_drone
     mkdir -p logs_fpv
 fi
@@ -59,6 +62,16 @@ for name in "$@"; do
             # estimate with truth in the observation (1 pos, 2 vel, 4 att, 8 rates).
             mask="${name#A_truth}"
             args="$COMMON --env.obs_mode=2 --env.fpv_cam_pitch=20.0 --env.fpv_corner_noise=0.015 --env.fpv_drop_prob=0.05 --env.fpv_cam_hz=60.0 --env.action_mode=1 --train.learning_rate=0.003 --env.fpv_obs_truth=$mask"
+            ;;
+        F8_s2r_20g)
+            # Sim-to-real torture-hardened Day-1 indoor policy (2.0 g cap, ~3.5 m/s):
+            # wide quadratic duct drag, OU turbulence gusts, wide thrust/curve/sag DR,
+            # EKF gate switching, 16.7 Hz/30 ms CRSF + high-G AHRS bias, +-10 ms lag err.
+            args="$COMMON --env.obs_mode=2 --env.action_mode=1 --env.ctbr_max_thrust=2.0 --env.dr=0.15 --env.drag2_min=0.0 --env.drag2_max=0.015 --env.gust_std=0.10 --env.thrust_scale_min=0.80 --env.thrust_scale_max=1.15 --env.thrust_drift=0.08 --env.thrust_curve_min=0.80 --env.thrust_curve_max=1.25 --env.rate_gain_dr=0.25 --env.rate_scale_dr=0.08 --env.cmd_lag_max=0.020 --env.ext_force_dr=0.08 --env.com_offset_max=0.002 --env.obs_latency_min=3 --env.obs_latency_max=5 --env.act_latency_min=1 --env.act_latency_max=2 --env.fpv_obs_lag_err=1 --env.fpv_cam_pitch=20.0 --env.fpv_corner_noise=0.018 --env.fpv_drop_prob=0.08 --env.fpv_cam_hz=60.0 --env.fpv_spawn_mode=1 --env.fpv_ekf_gate_switch=1 --env.fpv_crsf_div=6 --env.fpv_crsf_delay=3 --env.fpv_crsf_acc_bias=0.5 --train.logstd_min=-1.6 --train.logstd_max=0.0 --train.learning_rate=0.0015"
+            ;;
+        F8_s2r_25g)
+            # Same torture-hardened sim-to-real recipe at 2.5 g cap (~4.5 m/s faster racer).
+            args="$COMMON --env.obs_mode=2 --env.action_mode=1 --env.ctbr_max_thrust=2.5 --env.dr=0.15 --env.drag2_min=0.0 --env.drag2_max=0.015 --env.gust_std=0.10 --env.thrust_scale_min=0.80 --env.thrust_scale_max=1.15 --env.thrust_drift=0.08 --env.thrust_curve_min=0.80 --env.thrust_curve_max=1.25 --env.rate_gain_dr=0.25 --env.rate_scale_dr=0.08 --env.cmd_lag_max=0.020 --env.ext_force_dr=0.08 --env.com_offset_max=0.002 --env.obs_latency_min=3 --env.obs_latency_max=5 --env.act_latency_min=1 --env.act_latency_max=2 --env.fpv_obs_lag_err=1 --env.fpv_cam_pitch=20.0 --env.fpv_corner_noise=0.018 --env.fpv_drop_prob=0.08 --env.fpv_cam_hz=60.0 --env.fpv_spawn_mode=1 --env.fpv_ekf_gate_switch=1 --env.fpv_crsf_div=6 --env.fpv_crsf_delay=3 --env.fpv_crsf_acc_bias=0.5 --train.logstd_min=-1.6 --train.logstd_max=0.0 --train.learning_rate=0.0015"
             ;;
         *)
             echo "unknown config $name" >&2

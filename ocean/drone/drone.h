@@ -217,6 +217,12 @@ struct Env {
     int fpv_crsf_div;         // CRSF ATTITUDE divisor (4=25Hz, 8=12.5Hz, 10=10Hz, 0=off)
     int fpv_crsf_delay;       // CRSF ATTITUDE delay in 10ms ticks (default 2=20ms)
     float fpv_crsf_acc_bias;  // Betaflight high-G Mahony AHRS bias strength (0=off, 1=harsh)
+    float drag2_min;          // quadratic aerodynamic drag min N/(m/s)^2
+    float drag2_max;          // quadratic aerodynamic drag max N/(m/s)^2
+    float gust_std;           // OU turbulence gust force std in units of m*g
+    int fpv_obs_lag_err;      // random +-N tick mismatch between true obs_latency and EKF nominal lag
+    float* gust_f;            // [num_agents * 3] current OU gust force (N)
+    int* obs_lag_nom_err;     // [num_agents] per-episode EKF nominal lag error (ticks)
     int fpv_static_clutter;   // wall + interior objects per track
     int fpv_fake_gates;       // gate-sized bright squares per track (worst case)
     int fpv_n_clutter;
@@ -264,6 +270,8 @@ void init(DroneEnv* env) {
     env->fpv_last_frame = (int*)calloc(n, sizeof(int));
     env->fpv_cam_obs = (float*)calloc((size_t)n * 14, sizeof(float));
     env->fpv_cam_err = (float*)calloc((size_t)n * 3, sizeof(float));
+    env->gust_f = (float*)calloc((size_t)n * 3, sizeof(float));
+    env->obs_lag_nom_err = (int*)calloc(n, sizeof(int));
     env->ekf = (FpvEkf*)calloc(n, sizeof(FpvEkf));
     for (int i = 0; i < n; i++) {
         env->ctbr_drone[i] = env->ctbr;
@@ -296,6 +304,18 @@ static void drone_randomize(DroneEnv* env, int idx) {
         float oy = rndf(-env->com_offset_max, env->com_offset_max, rng);
         p->ext_tx = oy * mg;
         p->ext_ty = -ox * mg;
+    }
+    if (env->drag2_max > 0.0f) {
+        p->b_drag2 = rndf(env->drag2_min, env->drag2_max, rng);
+    } else {
+        p->b_drag2 = 0.0f;
+    }
+    env->gust_f[3 * idx + 0] = env->gust_f[3 * idx + 1] = env->gust_f[3 * idx + 2] = 0.0f;
+    if (env->fpv_obs_lag_err > 0) {
+        int span = 2 * env->fpv_obs_lag_err + 1;
+        env->obs_lag_nom_err[idx] = (int)(rand_r(rng) % (unsigned int)span) - env->fpv_obs_lag_err;
+    } else {
+        env->obs_lag_nom_err[idx] = 0;
     }
     CtbrConfig* c = &env->ctbr_drone[idx];
     *c = env->ctbr;
@@ -379,6 +399,7 @@ void reset_agent(DroneEnv* env, int idx) {
             // fpv_map_persist: the refined gate map survives the reset (later laps / flights on
             // the same track start from what earlier ones learned); drone states start fresh.
             FpvEkf* ek = &env->ekf[idx];
+#if EKF_MAP_REFINE
             enum { NG3 = 3 * EKF_MAX_GATES };
             float keep_x[NG3], keep_P[NG3][NG3];
             int keep = 0, track = 0;
@@ -390,11 +411,13 @@ void reset_agent(DroneEnv* env, int idx) {
                     for (int b = 0; b < NG3; b++) keep_P[a][b] = ek->P[EKF_GATE0 + a][EKF_GATE0 + b];
                 }
             }
+#endif
             ekf_reset(ek, &agent->state, &env->rng, thr_prior);
             if (env->task == TASK_FPV_RACE) {
                 ek->ekf_gate_idx = ((const FpvRaceState*)env->task_state)->gate_idx[idx];
                 ek->ekf_approached = 0;
             }
+#if EKF_MAP_REFINE
             if (keep) {
                 for (int a = 0; a < NG3; a++) {
                     ek->x[EKF_GATE0 + a] = keep_x[a];
@@ -402,6 +425,7 @@ void reset_agent(DroneEnv* env, int idx) {
                 }
             }
             ek->map_track = track;
+#endif
         }
     }
 }
@@ -872,24 +896,29 @@ static void compute_ekf_observations(DroneEnv* env) {
             if (gates_map != NULL) {
                 for (int g = 0; g < num_gates && g < EKF_MAX_GATES; g++) {
                     gref[g] = gates_map[g];
+#if EKF_MAP_REFINE
                     gref[g].pos.x += e->x[EKF_GATE0 + 3 * g + 0];
                     gref[g].pos.y += e->x[EKF_GATE0 + 3 * g + 1];
                     gref[g].pos.z += e->x[EKF_GATE0 + 3 * g + 2];
+#endif
                 }
             }
+            int eff_obs_nom = obs_lat_nom + env->obs_lag_nom_err[i];
+            if (eff_obs_nom < 0) eff_obs_nom = 0;
+            if (eff_obs_nom >= DRONE_HIST) eff_obs_nom = DRONE_HIST - 1;
             if (gates != NULL && num_gates > 0) {
                 if (env->fpv_det_mode == 3)
                     ekf_update_cam_ransac(e, gref, num_gates < EKF_MAX_GATES ? num_gates : EKF_MAX_GATES, cam_pitch_nom_rad,
-                        env->obs_latency[i], obs_lat_nom, &env->assoc_stats);
+                        env->obs_latency[i], eff_obs_nom, &env->assoc_stats);
                 else if (env->fpv_det_mode == 2)
                     ekf_update_cam_quads(e, gref, num_gates < EKF_MAX_GATES ? num_gates : EKF_MAX_GATES, cam_pitch_nom_rad,
-                        env->obs_latency[i], obs_lat_nom, &env->assoc_stats);
+                        env->obs_latency[i], eff_obs_nom, &env->assoc_stats);
                 else if (env->fpv_det_mode == 1)
                     ekf_update_cam_unlabeled(e, gref, num_gates < EKF_MAX_GATES ? num_gates : EKF_MAX_GATES, cam_pitch_nom_rad,
-                        env->obs_latency[i], obs_lat_nom, &env->assoc_stats);
+                        env->obs_latency[i], eff_obs_nom, &env->assoc_stats);
                 else
                     ekf_update_cam(e, gref, num_gates < EKF_MAX_GATES ? num_gates : EKF_MAX_GATES, cam_pitch_nom_rad,
-                        env->obs_latency[i], obs_lat_nom);
+                        env->obs_latency[i], eff_obs_nom);
             }
             if (env->fpv_ekf_gate_switch && gates_map != NULL && num_gates > 0) {
                 int gi = e->ekf_gate_idx;
@@ -950,8 +979,10 @@ static void compute_ekf_observations(DroneEnv* env) {
             int gc = env->fpv_ekf_gate_switch ? e->ekf_gate_idx : fsr->gate_idx[i];
             int gn = (gc + 1) % ng;
             cur_ref = fsr->gates_map[gc]; next_ref = fsr->gates_map[gn];
+#if EKF_MAP_REFINE
             if (gc < EKF_MAX_GATES) { cur_ref.pos.x += e->x[EKF_GATE0 + 3 * gc]; cur_ref.pos.y += e->x[EKF_GATE0 + 3 * gc + 1]; cur_ref.pos.z += e->x[EKF_GATE0 + 3 * gc + 2]; }
             if (gn < EKF_MAX_GATES) { next_ref.pos.x += e->x[EKF_GATE0 + 3 * gn]; next_ref.pos.y += e->x[EKF_GATE0 + 3 * gn + 1]; next_ref.pos.z += e->x[EKF_GATE0 + 3 * gn + 2]; }
+#endif
             cur_gate = &cur_ref; next_gate = &next_ref;
         }
 
@@ -1104,6 +1135,18 @@ static void drone_tick(DroneEnv* env) {
             physics_set_k_thrust((Physics*)env->physics, i, env->k_thrust0[i] *
                 (1.0f + env->thrust_drift_rate[i] * (float)env->drones[i].episode_length));
     }
+    if (env->gust_std > 0.0f) {
+        // Ornstein-Uhlenbeck indoor turbulence / prop-wash gust force (tau = 0.35 s)
+        const float a_ou = expf(-ACTION_DT / 0.35f);
+        const float b_ou = sqrtf(1.0f - a_ou * a_ou);
+        for (int i = 0; i < env->num_agents; i++) {
+            Params* p = &env->drones[i].params;
+            float sig = env->gust_std * p->mass * p->gravity;
+            float* g = &env->gust_f[3 * i];
+            for (int k = 0; k < 3; k++) g[k] = a_ou * g[k] + b_ou * sig * rndn(&env->rng);
+            physics_set_ext_force((Physics*)env->physics, i, p->ext_fx + g[0], p->ext_fy + g[1], p->ext_fz + g[2]);
+        }
+    }
 
     bool ideal_act = env->action_mode == ACTION_MOTOR && env->act_latency_max == 0 &&
         env->cmd_lag_max == 0.0f;
@@ -1202,6 +1245,8 @@ void puf_close(DroneEnv* env) {
     free(env->fpv_last_frame);
     free(env->fpv_cam_obs);
     free(env->fpv_cam_err);
+    free(env->gust_f);
+    free(env->obs_lag_nom_err);
     free(env->ekf);
     env->ctbr_drone = NULL;
     env->k_thrust0 = env->thrust_drift_rate = env->cmd_alpha = env->cmd_filt = NULL;
@@ -1426,6 +1471,10 @@ void puf_init(Env* env, Dict* kwargs) {
     env->fpv_crsf_div = (int)drone_kw(kwargs, "fpv_crsf_div", 4.0f);
     env->fpv_crsf_delay = (int)drone_kw(kwargs, "fpv_crsf_delay", 2.0f);
     env->fpv_crsf_acc_bias = drone_kw(kwargs, "fpv_crsf_acc_bias", 0.0f);
+    env->drag2_min = drone_kw(kwargs, "drag2_min", 0.0f);
+    env->drag2_max = drone_kw(kwargs, "drag2_max", 0.0f);
+    env->gust_std = drone_kw(kwargs, "gust_std", 0.0f);
+    env->fpv_obs_lag_err = (int)drone_kw(kwargs, "fpv_obs_lag_err", 0.0f);
 
     drone_fill_task_config(env);
 

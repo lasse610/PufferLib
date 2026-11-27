@@ -43,6 +43,7 @@ typedef struct {
     vf k_ang_damp;
     vf k_drag;
     vf b_drag;
+    vf b_drag2;
     vf gravity;
     vf max_rpm;
     vf max_vel;
@@ -163,10 +164,12 @@ static inline void compute_derivatives(Statev* state, const Paramsv* params, con
     };
 
     d->vel = state->vel;
+    vf vmag = v_sqrt(state->vel.x * state->vel.x + state->vel.y * state->vel.y + state->vel.z * state->vel.z);
+    vf drag = params->b_drag + params->b_drag2 * vmag;
     d->v_dot = (Vec3v){
-        (F_prop.x - params->b_drag * state->vel.x + params->ext_fx) * params->inv_mass,
-        (F_prop.y - params->b_drag * state->vel.y + params->ext_fy) * params->inv_mass,
-        ((F_prop.z - params->b_drag * state->vel.z + params->ext_fz) * params->inv_mass) - params->gravity,
+        (F_prop.x - drag * state->vel.x + params->ext_fx) * params->inv_mass,
+        (F_prop.y - drag * state->vel.y + params->ext_fy) * params->inv_mass,
+        ((F_prop.z - drag * state->vel.z + params->ext_fz) * params->inv_mass) - params->gravity,
     };
 
     Quatv omega_q = (Quatv){(vf){0}, state->omega.x, state->omega.y, state->omega.z};
@@ -304,6 +307,7 @@ static inline void physics_set_drone(Physics* phys, int i, const Params* p, cons
     pv->k_ang_damp[l] = p->k_ang_damp;
     pv->k_drag[l] = p->k_drag;
     pv->b_drag[l] = p->b_drag;
+    pv->b_drag2[l] = p->b_drag2;
     pv->gravity[l] = p->gravity;
     pv->max_rpm[l] = p->max_rpm;
     pv->max_vel[l] = p->max_vel;
@@ -332,6 +336,14 @@ static inline void physics_set_drone(Physics* phys, int i, const Params* p, cons
 // Change the thrust coefficient of one drone mid-episode (battery sag drift).
 static inline void physics_set_k_thrust(Physics* phys, int i, float k_thrust) {
     phys->params[i / DRONE_LANES].k_thrust[i % DRONE_LANES] = k_thrust;
+}
+
+static inline void physics_set_ext_force(Physics* phys, int i, float fx, float fy, float fz) {
+    Paramsv* pv = &phys->params[i / DRONE_LANES];
+    int l = i % DRONE_LANES;
+    pv->ext_fx[l] = fx;
+    pv->ext_fy[l] = fy;
+    pv->ext_fz[l] = fz;
 }
 
 static inline State physics_get_state(const Physics* phys, int i) {

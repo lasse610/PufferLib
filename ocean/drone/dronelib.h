@@ -95,6 +95,7 @@ typedef struct {
     float k_ang_damp;
     float k_drag;
     float b_drag;
+    float b_drag2; // quadratic aerodynamic drag N/(m/s)^2 (default 0)
     float gravity;
     float max_rpm;
     float max_vel;

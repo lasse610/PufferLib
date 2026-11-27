@@ -15,17 +15,24 @@
 #include <string.h>
 #include "dronelib.h"
 
-#define EKF_MAX_GATES 8
-#define EKF_GATE0 11 // first gate-offset state: gate g offset at EKF_GATE0 + 3 g (x, y, z)
-#define EKF_DIM (EKF_GATE0 + 3 * EKF_MAX_GATES) // pos3, vel3, yaw_bias, thrust_scale,
-        // camera mount yaw/pitch/roll, then per-gate map position offsets (EKF-SLAM)
+#define EKF_MAX_GATES 6
+#define EKF_DRAG 11  // online quadratic aerodynamic drag cd2 (N/(m/s)^2)
+#define EKF_GATE0 12 // first gate-offset state: gate g offset at EKF_GATE0 + 3 g (x, y, z)
 #ifndef EKF_MAP_REFINE
 #define EKF_MAP_REFINE 1 // estimate gate map position offsets online
 #endif
+#define EKF_DIM (EKF_MAP_REFINE ? (EKF_GATE0 + 3 * EKF_MAX_GATES) : EKF_GATE0)
+        // pos3, vel3, yaw_bias, thrust_scale, cam mount3, quad_drag1 [, gate map 3*6]
 #define EKF_MAP_SIGMA0 0.03f // m, prior std of the measured gate map (per axis)
 #ifndef EKF_MOUNT_CAL
 #define EKF_MOUNT_CAL 1 // estimate the camera mount offsets (states 8-10) online
 #endif
+#ifndef EKF_DRAG_CAL
+#define EKF_DRAG_CAL 1 // estimate quadratic duct drag (state 11) online
+#endif
+#define EKF_DRAG_INIT 0.0015f  // N/(m/s)^2 gentle prior mean (realistic 65 mm frontal drag)
+#define EKF_DRAG_SIGMA0 0.004f // N/(m/s)^2 prior std (smoothly adapts to 0..0.015 without destabilizing!)
+#define EKF_Q_DRAG 0.00003f    // slow random walk per tick
 #define EKF_MOUNT_SIGMA0 0.035f // rad, mounting tolerance prior (~2 deg)
 #define EKF_Q_MOUNT 0.00002f    // rad per tick (mount is rigid; allows slow settling)
 #define EKF_PITCH_LIM 1.50f // rad; ZYX Euler pitch kept off +-90 deg (roll wraps freely)
@@ -193,14 +200,16 @@ static inline void ekf_reset(FpvEkf* e, const State* true_state, unsigned int* r
     e->x[5] = true_state->vel.z + 0.10f * rndn(rng);
     e->x[6] = 0.07f * rndn(rng); // initial yaw bias error (~4 deg)
     e->x[7] = thr_prior > 0.0f ? thr_prior : 1.0f; // hover-calibrated thrust scale, or nominal
-    for (int i = 8; i < EKF_DIM; i++) e->x[i] = 0.0f; // mount offsets + gate map offsets
+    for (int i = 8; i < EKF_DIM; i++) e->x[i] = 0.0f; // mount offsets + drag + gate map offsets
+    e->x[EKF_DRAG] = EKF_DRAG_CAL ? EKF_DRAG_INIT : 0.0f;
 
     float ms2 = EKF_MOUNT_CAL ? EKF_MOUNT_SIGMA0 * EKF_MOUNT_SIGMA0 : 1e-12f;
+    float ds2 = EKF_DRAG_CAL ? EKF_DRAG_SIGMA0 * EKF_DRAG_SIGMA0 : 1e-12f;
     float diag[EKF_DIM] = {
         0.08f * 0.08f, 0.08f * 0.08f, 0.08f * 0.08f,
         0.35f * 0.35f, 0.35f * 0.35f, 0.35f * 0.35f,
         0.12f * 0.12f, EKF_THR_SIGMA0 * EKF_THR_SIGMA0,
-        ms2, ms2, ms2,
+        ms2, ms2, ms2, ds2,
     };
     for (int i = EKF_GATE0; i < EKF_DIM; i++)
         diag[i] = EKF_MAP_REFINE ? EKF_MAP_SIGMA0 * EKF_MAP_SIGMA0 : 1e-12f;
@@ -396,11 +405,19 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
     ekf_rpy_to_R(e->rpy_cur[0], e->rpy_cur[1], yaw_e, R, NULL);
     float zx = R[2], zy = R[5], zz = R[8];
     float drag_k = prof->b_drag / prof->mass;
+    float vmag = sqrtf(e->x[3] * e->x[3] + e->x[4] * e->x[4] + e->x[5] * e->x[5]);
+    float drag2_k = (EKF_DRAG_CAL ? e->x[EKF_DRAG] : 0.0f) / prof->mass;
+    float d_tot = drag_k + drag2_k * vmag;
 
     e->sh_fnom = f_nom;
-    float ax = zx * f_nom * e->x[7] - drag_k * e->x[3];
-    float ay = zy * f_nom * e->x[7] - drag_k * e->x[4];
-    float az = zz * f_nom * e->x[7] - BASE_GRAVITY - drag_k * e->x[5];
+    float ax = zx * f_nom * e->x[7] - d_tot * e->x[3];
+    float ay = zy * f_nom * e->x[7] - d_tot * e->x[4];
+    float az = zz * f_nom * e->x[7] - BASE_GRAVITY - d_tot * e->x[5];
+
+    // Sparse Jacobian coefficients for F[3..5, 7] (thrust_scale) and F[3..5, EKF_DRAG] (cd2).
+    float dv_dcx = EKF_DRAG_CAL ? -(vmag * e->x[3] / prof->mass) * dt : 0.0f;
+    float dv_dcy = EKF_DRAG_CAL ? -(vmag * e->x[4] / prof->mass) * dt : 0.0f;
+    float dv_dcz = EKF_DRAG_CAL ? -(vmag * e->x[5] / prof->mass) * dt : 0.0f;
 
     e->x[0] = clampf(e->x[0] + e->x[3] * dt + 0.5f * ax * dt * dt, -10.0f, 10.0f);
     e->x[1] = clampf(e->x[1] + e->x[4] * dt + 0.5f * ay * dt * dt, -10.0f, 10.0f);
@@ -409,16 +426,16 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
     e->x[4] = clampf(e->x[4] + ay * dt, -prof->max_vel, prof->max_vel);
     e->x[5] = clampf(e->x[5] + az * dt, -prof->max_vel, prof->max_vel);
 
-    // 4. Covariance propagation P = F P F^T + Q (sparse F: only pos+=vel*dt and vel+=z*f_nom*dt*b).
+    // 4. Covariance propagation P = F P F^T + Q (sparse F: pos+=vel*dt, vel+=z*f_nom*dt*b - v*|v|/m*dt*cd2).
     float fx = zx * f_nom * dt, fy = zy * f_nom * dt, fz = zz * f_nom * dt;
     float FP[EKF_DIM][EKF_DIM];
     for (int j = 0; j < EKF_DIM; j++) {
         FP[0][j] = e->P[0][j] + dt * e->P[3][j];
         FP[1][j] = e->P[1][j] + dt * e->P[4][j];
         FP[2][j] = e->P[2][j] + dt * e->P[5][j];
-        FP[3][j] = e->P[3][j] + fx * e->P[7][j];
-        FP[4][j] = e->P[4][j] + fy * e->P[7][j];
-        FP[5][j] = e->P[5][j] + fz * e->P[7][j];
+        FP[3][j] = e->P[3][j] + fx * e->P[7][j] + dv_dcx * e->P[EKF_DRAG][j];
+        FP[4][j] = e->P[4][j] + fy * e->P[7][j] + dv_dcy * e->P[EKF_DRAG][j];
+        FP[5][j] = e->P[5][j] + fz * e->P[7][j] + dv_dcz * e->P[EKF_DRAG][j];
         FP[6][j] = e->P[6][j];
         FP[7][j] = e->P[7][j];
         for (int k = 8; k < EKF_DIM; k++) FP[k][j] = e->P[k][j];
@@ -430,14 +447,15 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
         EKF_MOUNT_CAL ? EKF_Q_MOUNT * EKF_Q_MOUNT : 0.0f,
         EKF_MOUNT_CAL ? EKF_Q_MOUNT * EKF_Q_MOUNT : 0.0f,
         EKF_MOUNT_CAL ? EKF_Q_MOUNT * EKF_Q_MOUNT : 0.0f,
+        EKF_DRAG_CAL ? EKF_Q_DRAG * EKF_Q_DRAG : 0.0f,
     };
     for (int i = 0; i < EKF_DIM; i++) {
         e->P[i][0] = FP[i][0] + dt * FP[i][3];
         e->P[i][1] = FP[i][1] + dt * FP[i][4];
         e->P[i][2] = FP[i][2] + dt * FP[i][5];
-        e->P[i][3] = FP[i][3] + fx * FP[i][7];
-        e->P[i][4] = FP[i][4] + fy * FP[i][7];
-        e->P[i][5] = FP[i][5] + fz * FP[i][7];
+        e->P[i][3] = FP[i][3] + fx * FP[i][7] + dv_dcx * FP[i][EKF_DRAG];
+        e->P[i][4] = FP[i][4] + fy * FP[i][7] + dv_dcy * FP[i][EKF_DRAG];
+        e->P[i][5] = FP[i][5] + fz * FP[i][7] + dv_dcz * FP[i][EKF_DRAG];
         e->P[i][6] = FP[i][6];
         e->P[i][7] = FP[i][7];
         for (int k = 8; k < EKF_DIM; k++) e->P[i][k] = FP[i][k];
@@ -461,11 +479,12 @@ static inline void ekf_apply_dx(FpvEkf* e, float dx_tot[EKF_DIM]) {
     dx_tot[6] = clampf(dx_tot[6], -0.25f, 0.25f);
     dx_tot[7] = clampf(dx_tot[7], -0.15f, 0.15f);
     for (int i = 8; i < 11; i++) dx_tot[i] = clampf(dx_tot[i], -0.01f, 0.01f);
+    dx_tot[EKF_DRAG] = clampf(dx_tot[EKF_DRAG], -0.0008f, 0.0008f);
     for (int i = EKF_GATE0; i < EKF_DIM; i++) dx_tot[i] = clampf(dx_tot[i], -0.03f, 0.03f);
 
     for (int i = 0; i < EKF_DIM; i++) {
         e->x[i] += dx_tot[i];
-        if (e->P[i][i] < 1e-5f && (i < 8 || (i < EKF_GATE0 && EKF_MOUNT_CAL) || (i >= EKF_GATE0 && EKF_MAP_REFINE))) e->P[i][i] = 1e-5f;
+        if (e->P[i][i] < 1e-6f && (i < 8 || (i < 11 && EKF_MOUNT_CAL) || (i == EKF_DRAG && EKF_DRAG_CAL) || (i >= EKF_GATE0 && EKF_MAP_REFINE))) e->P[i][i] = 1e-6f;
         if (e->P[i][i] > 4.0f) e->P[i][i] = 4.0f;
         for (int j = i + 1; j < EKF_DIM; j++) {
             float sym = 0.5f * (e->P[i][j] + e->P[j][i]);
@@ -478,6 +497,7 @@ static inline void ekf_apply_dx(FpvEkf* e, float dx_tot[EKF_DIM]) {
     e->x[6] = ekf_wrap_pi(e->x[6]);
     e->x[7] = clampf(e->x[7], 0.65f, 1.45f);
     for (int i = 8; i < 11; i++) e->x[i] = clampf(e->x[i], -0.12f, 0.12f);
+    e->x[EKF_DRAG] = clampf(e->x[EKF_DRAG], 0.0f, 0.025f);
     for (int i = EKF_GATE0; i < EKF_DIM; i++) e->x[i] = clampf(e->x[i], -0.25f, 0.25f);
     // Fixed-lag history shift so subsequent delayed updates don't double-count!
     for (int h = 0; h < DRONE_HIST; h++) {
@@ -606,9 +626,13 @@ static inline int ekf_corner_model(float px, float py, float pz, float yb,
 // Gate map offset Jacobian: moving gate g by +d moves every corner by +d, which for the
 // camera is the same as moving the camera by -d.
 static inline void ekf_add_gate_jac(float h[2][EKF_DIM], int g) {
-    if (!EKF_MAP_REFINE || g < 0 || g >= EKF_MAX_GATES) return;
+#if EKF_MAP_REFINE
+    if (g < 0 || g >= EKF_MAX_GATES) return;
     for (int r = 0; r < 2; r++)
         for (int k = 0; k < 3; k++) h[r][EKF_GATE0 + 3 * g + k] = -h[r][k];
+#else
+    (void)h; (void)g;
+#endif
 }
 
 // Dense scalar Kalman helpers (all states).

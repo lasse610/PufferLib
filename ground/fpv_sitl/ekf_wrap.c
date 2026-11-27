@@ -81,12 +81,14 @@ void ekf_api_reset(EkfHandle* h, const float init_pos[3], const float init_vel[3
     e->x[3] = init_vel[0]; e->x[4] = init_vel[1]; e->x[5] = init_vel[2];
     e->x[6] = 0.0f;
     e->x[7] = 1.0f;
+    e->x[EKF_DRAG] = EKF_DRAG_CAL ? EKF_DRAG_INIT : 0.0f;
     float ms2 = EKF_MOUNT_CAL ? EKF_MOUNT_SIGMA0 * EKF_MOUNT_SIGMA0 : 1e-12f;
+    float ds2 = EKF_DRAG_CAL ? EKF_DRAG_SIGMA0 * EKF_DRAG_SIGMA0 : 1e-12f;
     float diag[EKF_DIM] = {
         0.08f * 0.08f, 0.08f * 0.08f, 0.08f * 0.08f,
         0.35f * 0.35f, 0.35f * 0.35f, 0.35f * 0.35f,
         0.12f * 0.12f, EKF_THR_SIGMA0 * EKF_THR_SIGMA0,
-        ms2, ms2, ms2,
+        ms2, ms2, ms2, ds2,
     };
     for (int i = EKF_GATE0; i < EKF_DIM; i++)
         diag[i] = EKF_MAP_REFINE ? EKF_MAP_SIGMA0 * EKF_MAP_SIGMA0 : 1e-12f;
