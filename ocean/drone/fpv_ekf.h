@@ -134,6 +134,12 @@ typedef struct {
     int cand_cnt[16], cand_age[16];
     EkfFrameDiag diag;
     float act_prev[4];
+    // EKF-triggered gate transitions (fpv_ekf_gate_switch = 1) + realistic AHRS high-G bias
+    int ekf_gate_idx;
+    int ekf_approached;
+    Vec3 ekf_prev_pos;
+    Vec3 true_prev_vel;
+    Vec3 ahrs_up;
 } FpvEkf;
 
 static inline void ekf_quat_to_rpy(Quat q, float* roll, float* pitch, float* yaw) {
@@ -208,6 +214,9 @@ static inline void ekf_reset(FpvEkf* e, const State* true_state, unsigned int* r
     e->crsf_phase = (int)(rand_r(rng) % 4u);
     e->yaw_drift_rate = rndf(-0.045f, 0.045f, rng); // +-2.6 deg/s gyro yaw drift
     e->yaw_drift_acc = 0.0f;
+    e->ekf_prev_pos = (Vec3){e->x[0], e->x[1], e->x[2]};
+    e->true_prev_vel = true_state->vel;
+    e->ahrs_up = (Vec3){0.0f, 0.0f, 1.0f};
 
     for (int h = 0; h < DRONE_HIST; h++) {
         memcpy(e->x_hist[h], e->x, sizeof(e->x));
@@ -225,18 +234,46 @@ static inline void ekf_reset(FpvEkf* e, const State* true_state, unsigned int* r
 #ifndef EKF_SHADOW_THRUST
 #define EKF_SHADOW_THRUST 1
 #endif
+// Optional CRSF telemetry stress overrides (defaults = 25 Hz, 20 ms delay, no high-G AHRS bias).
+static __thread int g_crsf_div = 4;
+static __thread int g_crsf_delay = 2;
+static __thread float g_crsf_acc_bias = 0.0f;
+
 static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_max_thrust,
         int action_mode, float max_rate, float angle_limit_rad, float angle_kp,
         const float cmd[4], const State* true_state, int step_idx, unsigned int* rng,
         const CtbrConfig* ccfg_nom) {
     const float dt = ACTION_DT;
 
-    // 1. Sample 25 Hz CRSF ATTITUDE telemetry into delayed ring (20 ms delay = 2 ticks).
+    // 1. Sample CRSF ATTITUDE telemetry into delayed ring (default 25 Hz, 20 ms delay).
+    // When g_crsf_acc_bias > 0, simulate Betaflight's complementary/Mahony AHRS drifting
+    // its gravity estimate toward specific force (a_world + g) during sustained high-G turns.
+    if (g_crsf_acc_bias > 0.0f) {
+        Vec3 aw = scalmul3(sub3(true_state->vel, e->true_prev_vel), 1.0f / dt);
+        Vec3 fw = (Vec3){aw.x, aw.y, aw.z + BASE_GRAVITY};
+        float fn = norm3(fw);
+        if (fn > 1.0f) {
+            Vec3 u_acc = scalmul3(fw, 1.0f / fn);
+            float k = clampf(g_crsf_acc_bias * (dt / 2.5f), 0.0f, 0.25f);
+            e->ahrs_up.x += k * (u_acc.x - e->ahrs_up.x);
+            e->ahrs_up.y += k * (u_acc.y - e->ahrs_up.y);
+            e->ahrs_up.z += k * (u_acc.z - e->ahrs_up.z);
+            float an = norm3(e->ahrs_up);
+            if (an > 1e-4f) e->ahrs_up = scalmul3(e->ahrs_up, 1.0f / an);
+        }
+    }
+    e->true_prev_vel = true_state->vel;
+
     e->yaw_drift_acc += e->yaw_drift_rate * dt;
     int head = e->ring_head;
-    if (((step_idx + e->crsf_phase) % 4) == 0) {
+    if (g_crsf_div > 0 && ((step_idx + e->crsf_phase) % g_crsf_div) == 0) {
         float r, p, y;
         ekf_quat_to_rpy(true_state->quat, &r, &p, &y);
+        if (g_crsf_acc_bias > 0.0f) {
+            Vec3 ub = quat_rotate(quat_inverse(true_state->quat), e->ahrs_up);
+            p = -asinf(clampf(ub.x, -1.0f, 1.0f));
+            r = atan2f(ub.y, ub.z);
+        }
         e->crsf_ring[head][0] = r + 0.026f * rndn(rng); // ~1.5 deg accel/AHRS noise
         e->crsf_ring[head][1] = p + 0.026f * rndn(rng);
         e->crsf_ring[head][2] = ekf_wrap_pi(y + e->yaw_drift_acc + 0.015f * rndn(rng));
@@ -323,10 +360,11 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
         e->rpy_cur[2] = ekf_wrap_pi(e->rpy_cur[2] + e->omega_est[2] * dt);
     }
 
-    // Fuse delayed CRSF ATTITUDE packet (arrives 2 ticks = 20 ms after FC sampled it).
-    int csrc = (head - 2 + DRONE_HIST) % DRONE_HIST;
+    // Fuse delayed CRSF ATTITUDE packet (default 2 ticks = 20 ms after FC sampled it).
+    int cdel = g_crsf_delay < 0 ? 0 : (g_crsf_delay >= DRONE_HIST ? DRONE_HIST - 1 : g_crsf_delay);
+    int csrc = (head - cdel + DRONE_HIST) % DRONE_HIST;
     e->crsf_age++;
-    if (e->crsf_valid[csrc]) {
+    if (g_crsf_div > 0 && e->crsf_valid[csrc]) {
         e->crsf_age = 0;
         // Blend toward CRSF attitude (compensates roll/pitch drift completely; yaw drift
         // is tracked by x[6] = yaw_bias during camera updates).
