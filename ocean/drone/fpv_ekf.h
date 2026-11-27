@@ -1208,6 +1208,9 @@ static inline void ekf_update_cam_quads(FpvEkf* e, const Target* gates, int num_
 #ifndef EKF_RANSAC_GEN_NV
 #define EKF_RANSAC_GEN_NV 3
 #endif
+#ifndef EKF_RANSAC_PRUNE
+#define EKF_RANSAC_PRUNE 1 // only unexplained outlines propose alternative corrections
+#endif
 #ifndef EKF_RANSAC_CONFIRM
 #define EKF_RANSAC_CONFIRM 3
 #endif
@@ -1388,8 +1391,15 @@ static inline void ekf_update_cam_ransac(FpvEkf* e, const Target* gates, int num
     int hq[EKF_MAX_HYP], hgate[EKF_MAX_HYP], hsh[EKF_MAX_HYP];
     int nh = 1; // hypothesis 0 = no correction
     hq[0] = -1; hgate[0] = -1; hsh[0] = 0;
-    for (int q = 0; q < nq; q++) {
+    // Fast path (exact): if "no correction" already explains every usable outline, no other
+    // proposal can have more support and ties go to the smaller correction -> skip the search.
+    static __thread int in_gate_h[EKF_MAX_HYP][EKF_MAX_QUADS], in_shift_h[EKF_MAX_HYP][EKF_MAX_QUADS];
+    int null_sup, null_ng, all_explained = 1;
+    null_sup = ekf_consensus(cf, usable, nvq, ng, po0, inv_in, in_gate_h[0], in_shift_h[0], &null_ng);
+    for (int q = 0; q < nq; q++) if (usable[q] && in_gate_h[0][q] == -1) all_explained = 0;
+    for (int q = 0; q < nq && !all_explained; q++) {
         if (!usable[q] || nvq[q] < EKF_RANSAC_GEN_NV) continue; // fragments only support, never propose
+        if (EKF_RANSAC_PRUNE && in_gate_h[0][q] != -1) continue; // already explained by "no correction"
         float cbest[EKF_RANSAC_CAND_PER_Q];
         int cg[EKF_RANSAC_CAND_PER_Q], cs[EKF_RANSAC_CAND_PER_Q], nc = 0;
         int qc = cf->quad_color[q];
@@ -1423,15 +1433,16 @@ static inline void ekf_update_cam_ransac(FpvEkf* e, const Target* gates, int num
         }
         for (int c = 0; c < nc && nh < EKF_MAX_HYP; c++) { hq[nh] = q; hgate[nh] = cg[c]; hsh[nh] = cs[c]; nh++; }
     }
+    (void)null_sup; (void)null_ng;
 
     // 2. Each hypothesis' correction (standalone fusion of its generating outline) and consensus.
     float hdx[EKF_MAX_HYP][EKF_DIM];
     int hsup[EKF_MAX_HYP], hng[EKF_MAX_HYP];
     int best = 0;
     float best_mag = 0.0f;
-    static __thread int in_gate_h[EKF_MAX_HYP][EKF_MAX_QUADS], in_shift_h[EKF_MAX_HYP][EKF_MAX_QUADS];
     for (int h = 0; h < nh; h++) {
         memset(hdx[h], 0, sizeof(hdx[h]));
+        if (h == 0) { hsup[0] = null_sup; hng[0] = null_ng; continue; }
         if (h > 0) {
             float Pl[EKF_DIM][EKF_DIM];
             memcpy(Pl, e->P, sizeof(Pl));

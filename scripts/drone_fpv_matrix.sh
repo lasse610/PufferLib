@@ -44,6 +44,14 @@ for name in "$@"; do
         F6_ekf_angle_lowlr)
             args="$COMMON --env.obs_mode=2 --env.fpv_cam_pitch=20.0 --env.fpv_corner_noise=0.015 --env.fpv_drop_prob=0.05 --env.fpv_cam_hz=60.0 --env.action_mode=2 --env.angle_limit_deg=50.0 --env.angle_kp=6.0 --train.learning_rate=0.005 --train.ent_coef=0.0005"
             ;;
+        F7_robust_acro)
+            # Consensus estimator on a realistic unlabeled gate-outline detector with clutter,
+            # fake gates, reflections, corner misses and frame drops (fpv_det_mode=3).
+            args="$COMMON --env.obs_mode=2 --env.fpv_cam_pitch=20.0 --env.fpv_corner_noise=0.02 --env.fpv_drop_prob=0.10 --env.fpv_cam_hz=60.0 --env.action_mode=1 --env.fpv_det_mode=3 --env.fpv_corner_drop=0.10 --env.fpv_fp_rate=1.5 --env.fpv_reflect_prob=0.3 --env.fpv_min_gate_size=0.04 --env.fpv_static_clutter=6 --env.fpv_fake_gates=1 --train.learning_rate=0.003"
+            ;;
+        F5_lr003)
+            args="$COMMON --env.obs_mode=2 --env.fpv_cam_pitch=20.0 --env.fpv_corner_noise=0.015 --env.fpv_drop_prob=0.05 --env.fpv_cam_hz=60.0 --env.action_mode=1 --train.learning_rate=0.003"
+            ;;
         *)
             echo "unknown config $name" >&2
             exit 1
