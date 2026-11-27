@@ -65,6 +65,7 @@ for name in "$@"; do
             exit 1
             ;;
     esac
+    args="$args ${FPV_EXTRA_LATE:-}"  # overrides applied after the config's own args
     if [ -n "${FPV_PRINT_ARGS:-}" ]; then echo "$args"; continue; fi
     echo "== $name: $args"
     # shellcheck disable=SC2086

@@ -36,6 +36,8 @@ typedef struct {
     double end_err[END_N];      // EKF position error at the last pre-end step, per end type
     double zero_len, zero_n;    // episodes that never passed a gate: mean length
     double first_gate_t, first_gate_n; // time to first gate
+    double later_pass, later_crash;    // gates passed / crashes after the first gate
+    double first_crash;                // crashes before the first gate
 } Stats;
 
 int main(int argc, char** argv) {
@@ -122,6 +124,9 @@ int main(int argc, char** argv) {
                     S.eps += 1.0;
                     int g = pgates[i];
                     if (g == 0) { S.zero_len += plen[i]; S.zero_n += 1.0; }
+                    int crashed = e != END_TIMEOUT;
+                    if (g == 0) S.first_crash += crashed;
+                    else { S.later_pass += g - 1; S.later_crash += crashed; }
                     S.gates += g;
                     S.gates_hist[g < 39 ? g : 39] += 1.0;
                     S.laps1 += g >= fc->num_gates;
@@ -157,6 +162,9 @@ int main(int argc, char** argv) {
     printf("EVAL %s\n  episodes %.0f (%d tracks x %d drones), deterministic policy, held-out tracks\n", ckpt, S.eps, tracks, drones);
     printf("  gates/episode %.2f   >=1 lap %.1f%%   >=2 laps %.1f%%   >=3 laps %.1f%%   speed %.2f m/s\n",
         S.gates / E, 100 * S.laps1 / E, 100 * S.laps2 / E, 100 * S.laps3 / E, S.speed / E);
+    printf("  per-gate crash chance: first gate %.1f%%, later gates %.2f%%  (-> clean 6-gate lap %.1f%%)\n",
+        100 * S.first_crash / E, 100 * S.later_crash / fmax(S.later_pass + S.later_crash, 1),
+        100 * pow(1.0 - S.later_crash / fmax(S.later_pass + S.later_crash, 1), 6));
     printf("  episode ends:");
     for (int k = 0; k < END_N; k++) printf("  %s %.1f%%", END_NAME[k], 100 * S.end[k] / E);
     printf("\n  EKF error at episode end:");
