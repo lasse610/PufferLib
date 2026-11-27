@@ -19,7 +19,8 @@ typedef struct {
 } FpvRaceConfig;
 
 typedef struct {
-    Target* gates;
+    Target* gates;      // true gates (physics, crossing, what the camera sees)
+    Target* gates_map;  // measured gate map the ground station believes (EKF + policy obs)
     int* gate_idx;
     int* gates_passed;
     int* crashed;
@@ -60,6 +61,7 @@ static void fpv_race_init(DroneEnv* env) {
     FpvRaceConfig* cfg = (FpvRaceConfig*)env->task_config;
     FpvRaceState* s = (FpvRaceState*)calloc(1, sizeof(FpvRaceState));
     s->gates = (Target*)calloc(cfg->num_gates, sizeof(Target));
+    s->gates_map = (Target*)calloc(cfg->num_gates, sizeof(Target));
     s->gate_idx = (int*)calloc(env->num_agents, sizeof(int));
     s->gates_passed = (int*)calloc(env->num_agents, sizeof(int));
     s->crashed = (int*)calloc(env->num_agents, sizeof(int));
@@ -71,6 +73,7 @@ static void fpv_race_close(DroneEnv* env) {
     FpvRaceState* s = (FpvRaceState*)env->task_state;
     if (s != NULL) {
         free(s->gates);
+        free(s->gates_map);
         free(s->gate_idx);
         free(s->gates_passed);
         free(s->crashed);
@@ -155,6 +158,29 @@ static void fpv_race_env_reset(DroneEnv* env) {
         tang.z = clampf(tang.z, -0.20f, 0.20f);
         len = norm3(tang);
         s->gates[i].normal = scalmul3(tang, 1.0f / len);
+    }
+
+    // Measured gate map: what we would get by measuring the gates in the apartment
+    // (tape measure / photogrammetry): per-gate position and orientation errors.
+    // Physical gates are not perfectly level; the measured map assumes they are.
+    if (env->fpv_gate_roll_err > 0.0f)
+        for (int i = 0; i < n; i++)
+            s->gates[i].roll = env->fpv_gate_roll_err * ((float)M_PI / 180.0f) * rndn(rng);
+    for (int i = 0; i < n; i++) {
+        s->gates_map[i] = s->gates[i];
+        s->gates_map[i].roll = 0.0f;
+        if (env->fpv_map_pos_err > 0.0f || env->fpv_map_ang_err > 0.0f) {
+            Target* m = &s->gates_map[i];
+            m->pos.x += env->fpv_map_pos_err * rndn(rng);
+            m->pos.y += env->fpv_map_pos_err * rndn(rng);
+            m->pos.z += env->fpv_map_pos_err * rndn(rng);
+            float a = env->fpv_map_ang_err * ((float)M_PI / 180.0f);
+            float dyaw = a * rndn(rng), dtilt = a * rndn(rng);
+            Vec3 nn = m->normal;
+            float cy = cosf(dyaw), sy = sinf(dyaw);
+            nn = (Vec3){cy * nn.x - sy * nn.y, sy * nn.x + cy * nn.y, nn.z + dtilt};
+            m->normal = scalmul3(nn, 1.0f / norm3(nn));
+        }
     }
 
     // Static clutter for the realistic detector (consumes RNG only when enabled).
@@ -314,6 +340,16 @@ static void fpv_race_log(DroneEnv* env, Drone* agent, int idx, Log* log, StepCac
     t->keys[1] += s->gates_passed[idx] >= c->num_gates ? 1.0f : 0.0f;
     t->keys[2] += (float)s->crashed[idx];
     t->keys[3] += agent->episode_length > 0 ? s->vel_sum[idx] / (float)agent->episode_length : 0.0f;
+}
+
+// Same as fpv_race_get_gates but from the measured map (what the ground station believes).
+static inline void fpv_race_get_map_gates(const DroneEnv* env, int idx,
+        const Target** cur_out, const Target** next_out) {
+    const FpvRaceConfig* c = (const FpvRaceConfig*)env->task_config;
+    const FpvRaceState* s = (const FpvRaceState*)env->task_state;
+    int g = s->gate_idx[idx];
+    *cur_out = &s->gates_map[g];
+    *next_out = &s->gates_map[(g + 1) % c->num_gates];
 }
 
 // Helper for onboard FPV corner observations: returns current and next-next gates.

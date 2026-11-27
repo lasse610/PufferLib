@@ -68,6 +68,7 @@ typedef struct {
     Quat orientation;
     Vec3 normal;
     float radius;
+    float roll;      // FPV gates: rotation about the normal (rad); 0 = perfectly level
 } Target;
 
 typedef struct {

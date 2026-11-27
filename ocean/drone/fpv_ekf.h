@@ -587,6 +587,12 @@ static inline void ekf_gate_corners(const Target* gate, Vec3 corners[4]) {
     };
     float un = norm3(uvec);
     uvec = un > 1e-5f ? scalmul3(uvec, 1.0f / un) : (Vec3){0.0f, 0.0f, 1.0f};
+    if (gate->roll != 0.0f) { // gate leaning sideways: rotate its axes about the normal
+        float c = cosf(gate->roll), s_ = sinf(gate->roll);
+        Vec3 r2 = add3(scalmul3(rvec, c), scalmul3(uvec, s_));
+        Vec3 u2 = sub3(scalmul3(uvec, c), scalmul3(rvec, s_));
+        rvec = r2; uvec = u2;
+    }
     float gr = gate->radius;
     corners[0] = add3(sub3(gate->pos, scalmul3(rvec, gr)), scalmul3(uvec, gr));
     corners[1] = add3(add3(gate->pos, scalmul3(rvec, gr)), scalmul3(uvec, gr));

@@ -203,6 +203,12 @@ struct Env {
     float fpv_reflect_reject; // prob. the flipped color order of a reflection is recognized
     // Static clutter (mode 2): bright square-ish things fixed in the room for the whole track:
     // windows/screens on walls, lamps in the room, and adversarial gate-sized "fake gates".
+    float fpv_map_pos_err;    // gate map position error std (m), per axis per gate
+    float fpv_map_ang_err;    // gate map orientation error std (deg), yaw and tilt
+    float fpv_gate_roll_err;  // true gates lean sideways by N(0, this) deg; map assumes level
+    float fpv_mount_err;      // camera mount yaw/roll error std (deg), per episode
+    float fpv_lens_k_err;     // residual radial distortion after calibration, std of k
+    float* fpv_cam_err;       // [num_agents * 3] mount yaw, mount roll (rad), lens k
     int fpv_hover_calib;      // 1 = EKF starts with a hover-calibrated thrust scale
     int fpv_spawn_mode;       // 0 = legacy spawn, 1 = safe (no wall-clamped oblique starts)
     int fpv_obs_truth;        // ABLATION: bitmask of estimate parts replaced by truth in obs
@@ -252,6 +258,7 @@ void init(DroneEnv* env) {
     env->fpv_cam_phase = (float*)calloc(n, sizeof(float));
     env->fpv_last_frame = (int*)calloc(n, sizeof(int));
     env->fpv_cam_obs = (float*)calloc((size_t)n * 14, sizeof(float));
+    env->fpv_cam_err = (float*)calloc((size_t)n * 3, sizeof(float));
     env->ekf = (FpvEkf*)calloc(n, sizeof(FpvEkf));
     for (int i = 0; i < n; i++) {
         env->ctbr_drone[i] = env->ctbr;
@@ -346,6 +353,13 @@ void reset_agent(DroneEnv* env, int idx) {
         float pitch_deg = env->fpv_cam_pitch;
         if (env->dr > 0.0f) pitch_deg += rndf(-3.0f, 3.0f, &env->rng);
         env->fpv_cam_pitch_rad[idx] = pitch_deg * ((float)M_PI / 180.0f);
+        float* ce = &env->fpv_cam_err[3 * idx];
+        ce[0] = ce[1] = ce[2] = 0.0f;
+        if (env->fpv_mount_err > 0.0f) {
+            ce[0] = env->fpv_mount_err * ((float)M_PI / 180.0f) * rndn(&env->rng);
+            ce[1] = env->fpv_mount_err * ((float)M_PI / 180.0f) * rndn(&env->rng);
+        }
+        if (env->fpv_lens_k_err > 0.0f) ce[2] = env->fpv_lens_k_err * rndn(&env->rng);
         env->fpv_cam_phase[idx] = rndf(0.0f, 1.0f, &env->rng);
         env->fpv_last_frame[idx] = -1;
         memset(&env->fpv_cam_obs[(size_t)idx * 14], 0, 14 * sizeof(float));
@@ -395,43 +409,60 @@ static Drone drone_sensed(DroneEnv* env, const Drone* d) {
     return s;
 }
 
+// Unmodelled camera errors of the agent currently being rendered (thread-local: set by
+// compute_ekf_observations before running the detector): mount yaw, mount roll, lens k.
+static __thread float g_cam_err[3];
+
+static inline int fpv_project_point(const Drone* d, Quat q_inv, float cp, float sp, Vec3 p,
+        float* u, float* v, float* cz_out) {
+    Vec3 b = quat_rotate(q_inv, sub3(p, d->state.pos));
+    if (g_cam_err[0] != 0.0f) { // mount yaw error: rotate about body z
+        float c = cosf(g_cam_err[0]), s_ = sinf(g_cam_err[0]);
+        b = (Vec3){c * b.x - s_ * b.y, s_ * b.x + c * b.y, b.z};
+    }
+    float cz = b.x * cp + b.z * sp;
+    if (cz <= 0.08f) return 0;
+    float cx = -b.y, cy = b.x * sp - b.z * cp;
+    if (g_cam_err[1] != 0.0f) { // mount roll error: rotate about the optical axis
+        float c = cosf(g_cam_err[1]), s_ = sinf(g_cam_err[1]);
+        float nx = c * cx - s_ * cy, ny = s_ * cx + c * cy;
+        cx = nx; cy = ny;
+    }
+    *u = (cx / cz) / EKF_TAN_HFOV2;
+    *v = (cy / cz) / EKF_TAN_VFOV2;
+    if (g_cam_err[2] != 0.0f) { // residual radial distortion after lens calibration
+        float r2 = (*u) * (*u) + (*v) * (*v);
+        float f = 1.0f + g_cam_err[2] * r2;
+        *u *= f; *v *= f;
+    }
+    *cz_out = cz;
+    return 1;
+}
+
 // Project one upright square gate into an onboard wide-angle analog FPV camera
 // (120 deg HFOV x 95 deg VFOV, pitched upward by cam_pitch_rad). Returns 1 if detected.
 static int fpv_project_gate(const Drone* d, const Target* gate, float cam_pitch_rad,
         float noise_std, float drop_prob, unsigned int* rng, float out_uv[8]) {
-    const float tan_hfov2 = 1.7320508f; // tan(60 deg) -> 120 deg HFOV
-    const float tan_vfov2 = 1.0913085f; // tan(47.5 deg) -> 95 deg VFOV (4:3 analog)
-
+    // 120 deg HFOV x 95 deg VFOV (EKF_TAN_HFOV2 / EKF_TAN_VFOV2), via fpv_project_point
+    // so mount / lens errors and gate roll apply to every detector mode.
     if (drop_prob > 0.0f && rndf(0.0f, 1.0f, rng) < drop_prob) {
         memset(out_uv, 0, 8 * sizeof(float));
         return 0;
     }
 
-    Vec3 right, up;
-    fpv_gate_axes(gate->normal, &right, &up);
-    float r = gate->radius;
-    Vec3 corners[4] = {
-        add3(sub3(gate->pos, scalmul3(right, r)), scalmul3(up, r)), // TL
-        add3(add3(gate->pos, scalmul3(right, r)), scalmul3(up, r)), // TR
-        sub3(add3(gate->pos, scalmul3(right, r)), scalmul3(up, r)), // BR
-        sub3(sub3(gate->pos, scalmul3(right, r)), scalmul3(up, r)), // BL
-    };
+    Vec3 corners[4]; // TL, TR, BR, BL (includes the physical gate's roll)
+    ekf_gate_corners(gate, corners);
 
     Quat q_inv = quat_inverse(d->state.quat);
     float cp = cosf(cam_pitch_rad), sp = sinf(cam_pitch_rad);
     int in_view = 0;
     float uv[8];
     for (int k = 0; k < 4; k++) {
-        Vec3 b = quat_rotate(q_inv, sub3(corners[k], d->state.pos));
-        float cz = b.x * cp + b.z * sp;
-        if (cz <= 0.08f) {
+        float u, v, cz;
+        if (!fpv_project_point(d, q_inv, cp, sp, corners[k], &u, &v, &cz)) {
             memset(out_uv, 0, 8 * sizeof(float));
             return 0;
         }
-        float cx = -b.y;
-        float cy = b.x * sp - b.z * cp;
-        float u = (cx / cz) / tan_hfov2;
-        float v = (cy / cz) / tan_vfov2;
         if (fabsf(u) <= 1.05f && fabsf(v) <= 1.05f) in_view++;
         if (noise_std > 0.0f) {
             u += noise_std * rndn(rng);
@@ -553,17 +584,6 @@ static void compute_fpv_observations(DroneEnv* env) {
 
 // Normalized pixel of a world point in the drone's true onboard camera. Returns 0 if the
 // point is behind the camera.
-static inline int fpv_project_point(const Drone* d, Quat q_inv, float cp, float sp, Vec3 p,
-        float* u, float* v, float* cz_out) {
-    Vec3 b = quat_rotate(q_inv, sub3(p, d->state.pos));
-    float cz = b.x * cp + b.z * sp;
-    if (cz <= 0.08f) return 0;
-    *u = (-b.y / cz) / EKF_TAN_HFOV2;
-    *v = ((b.x * sp - b.z * cp) / cz) / EKF_TAN_VFOV2;
-    *cz_out = cz;
-    return 1;
-}
-
 static inline int fpv_poisson(float lambda, unsigned int* rng) {
     if (lambda <= 0.0f) return 0;
     float L = expf(-lambda), p = 1.0f;
@@ -724,12 +744,14 @@ static void fpv_detect_quads(DroneEnv* env, const Drone* d, float cam_pitch_rad,
 }
 
 static void compute_ekf_observations(DroneEnv* env) {
-    const Target* gates = NULL;
+    const Target* gates = NULL;     // true gates: what the camera sees
+    const Target* gates_map = NULL; // measured map: what the EKF and policy use
     int num_gates = 0;
     if (env->task == TASK_FPV_RACE) {
         const FpvRaceConfig* fc = (const FpvRaceConfig*)env->task_config;
         const FpvRaceState* fs = (const FpvRaceState*)env->task_state;
         gates = fs->gates;
+        gates_map = fs->gates_map;
         num_gates = fc->num_gates;
     }
 
@@ -759,6 +781,7 @@ static void compute_ekf_observations(DroneEnv* env) {
                 }
             }
             cf->has_frame = sample_cam;
+            for (int k = 0; k < 3; k++) g_cam_err[k] = env->fpv_cam_err[3 * i + k];
             if (sample_cam && gates != NULL && num_gates > 0 && env->fpv_det_mode >= 2) {
                 fpv_detect_quads(env, d, env->fpv_cam_pitch_rad[i], gates, num_gates, cf);
             } else if (sample_cam && gates != NULL && num_gates > 0 && env->fpv_det_mode == 1) {
@@ -813,19 +836,20 @@ static void compute_ekf_observations(DroneEnv* env) {
             // 3. Delayed direct-reprojection update from camera frame captured obs_latency ago.
             if (gates != NULL && num_gates > 0) {
                 if (env->fpv_det_mode == 3)
-                    ekf_update_cam_ransac(e, gates, num_gates, cam_pitch_nom_rad,
+                    ekf_update_cam_ransac(e, gates_map, num_gates, cam_pitch_nom_rad,
                         env->obs_latency[i], obs_lat_nom, &env->assoc_stats);
                 else if (env->fpv_det_mode == 2)
-                    ekf_update_cam_quads(e, gates, num_gates, cam_pitch_nom_rad,
+                    ekf_update_cam_quads(e, gates_map, num_gates, cam_pitch_nom_rad,
                         env->obs_latency[i], obs_lat_nom, &env->assoc_stats);
                 else if (env->fpv_det_mode == 1)
-                    ekf_update_cam_unlabeled(e, gates, num_gates, cam_pitch_nom_rad,
+                    ekf_update_cam_unlabeled(e, gates_map, num_gates, cam_pitch_nom_rad,
                         env->obs_latency[i], obs_lat_nom, &env->assoc_stats);
                 else
-                    ekf_update_cam(e, gates, num_gates, cam_pitch_nom_rad,
+                    ekf_update_cam(e, gates_map, num_gates, cam_pitch_nom_rad,
                         env->obs_latency[i], obs_lat_nom);
             }
             e->ring_head = (e->ring_head + 1) % DRONE_HIST;
+            g_cam_err[0] = g_cam_err[1] = g_cam_err[2] = 0.0f;
         } else if (env->fpv_cam_hz > 0.0f) {
             env->fpv_last_frame[i] = (int)floorf(((float)d->episode_length + env->fpv_cam_phase[i]) *
                 (env->fpv_cam_hz / 100.0f));
@@ -861,7 +885,7 @@ static void compute_ekf_observations(DroneEnv* env) {
         const Target* cur_gate = d->target;
         const Target* next_gate = d->target;
         if (env->task == TASK_FPV_RACE) {
-            fpv_race_get_gates(env, i, &cur_gate, &next_gate);
+            fpv_race_get_map_gates(env, i, &cur_gate, &next_gate);
         }
 
         float dcx = cur_gate->pos.x - px;
@@ -1110,6 +1134,7 @@ void puf_close(DroneEnv* env) {
     free(env->fpv_cam_phase);
     free(env->fpv_last_frame);
     free(env->fpv_cam_obs);
+    free(env->fpv_cam_err);
     free(env->ekf);
     env->ctbr_drone = NULL;
     env->k_thrust0 = env->thrust_drift_rate = env->cmd_alpha = env->cmd_filt = NULL;
@@ -1321,6 +1346,11 @@ void puf_init(Env* env, Dict* kwargs) {
     env->fpv_obs_truth = (int)drone_kw(kwargs, "fpv_obs_truth", 0.0f);
     env->fpv_spawn_mode = (int)drone_kw(kwargs, "fpv_spawn_mode", 0.0f);
     env->fpv_hover_calib = (int)drone_kw(kwargs, "fpv_hover_calib", 0.0f);
+    env->fpv_map_pos_err = drone_kw(kwargs, "fpv_map_pos_err", 0.0f);
+    env->fpv_map_ang_err = drone_kw(kwargs, "fpv_map_ang_err", 0.0f);
+    env->fpv_mount_err = drone_kw(kwargs, "fpv_mount_err", 0.0f);
+    env->fpv_gate_roll_err = drone_kw(kwargs, "fpv_gate_roll_err", 0.0f);
+    env->fpv_lens_k_err = drone_kw(kwargs, "fpv_lens_k_err", 0.0f);
     env->fpv_fake_gates = (int)drone_kw(kwargs, "fpv_fake_gates", 0.0f);
     env->fpv_color_err = drone_kw(kwargs, "fpv_color_err", 0.0f);
     env->fpv_reflect_reject = drone_kw(kwargs, "fpv_reflect_reject", 0.0f);
