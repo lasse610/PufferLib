@@ -15,7 +15,12 @@
 #include <string.h>
 #include "dronelib.h"
 
-#define EKF_DIM 8
+#define EKF_DIM 11 // pos3, vel3, yaw_bias, thrust_scale, camera mount yaw/pitch/roll offsets
+#ifndef EKF_MOUNT_CAL
+#define EKF_MOUNT_CAL 1 // estimate the camera mount offsets (states 8-10) online
+#endif
+#define EKF_MOUNT_SIGMA0 0.035f // rad, mounting tolerance prior (~2 deg)
+#define EKF_Q_MOUNT 0.00002f    // rad per tick (mount is rigid; allows slow settling)
 #define EKF_PITCH_LIM 1.50f // rad; ZYX Euler pitch kept off +-90 deg (roll wraps freely)
 #ifndef EKF_CRSF_GAIN
 #define EKF_CRSF_GAIN 0.65f // blend gain for delayed CRSF attitude packets
@@ -174,11 +179,14 @@ static inline void ekf_reset(FpvEkf* e, const State* true_state, unsigned int* r
     e->x[5] = true_state->vel.z + 0.10f * rndn(rng);
     e->x[6] = 0.07f * rndn(rng); // initial yaw bias error (~4 deg)
     e->x[7] = thr_prior > 0.0f ? thr_prior : 1.0f; // hover-calibrated thrust scale, or nominal
+    e->x[8] = e->x[9] = e->x[10] = 0.0f;          // camera mount offsets: nominal mounting
 
+    float ms2 = EKF_MOUNT_CAL ? EKF_MOUNT_SIGMA0 * EKF_MOUNT_SIGMA0 : 1e-12f;
     float diag[EKF_DIM] = {
         0.08f * 0.08f, 0.08f * 0.08f, 0.08f * 0.08f,
         0.35f * 0.35f, 0.35f * 0.35f, 0.35f * 0.35f,
         0.12f * 0.12f, EKF_THR_SIGMA0 * EKF_THR_SIGMA0,
+        ms2, ms2, ms2,
     };
     if (thr_prior > 0.0f) diag[7] = 0.02f * 0.02f;
     for (int i = 0; i < EKF_DIM; i++) e->P[i][i] = diag[i];
@@ -365,11 +373,17 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
         FP[5][j] = e->P[5][j] + fz * e->P[7][j];
         FP[6][j] = e->P[6][j];
         FP[7][j] = e->P[7][j];
+        FP[8][j] = e->P[8][j];
+        FP[9][j] = e->P[9][j];
+        FP[10][j] = e->P[10][j];
     }
     const float q_diag[EKF_DIM] = {
         0.002f * 0.002f, 0.002f * 0.002f, 0.002f * 0.002f,
         EKF_Q_VEL * EKF_Q_VEL, EKF_Q_VEL * EKF_Q_VEL, EKF_Q_VEL * EKF_Q_VEL,
         0.0025f * 0.0025f, EKF_Q_THR * EKF_Q_THR,
+        EKF_MOUNT_CAL ? EKF_Q_MOUNT * EKF_Q_MOUNT : 0.0f,
+        EKF_MOUNT_CAL ? EKF_Q_MOUNT * EKF_Q_MOUNT : 0.0f,
+        EKF_MOUNT_CAL ? EKF_Q_MOUNT * EKF_Q_MOUNT : 0.0f,
     };
     for (int i = 0; i < EKF_DIM; i++) {
         e->P[i][0] = FP[i][0] + dt * FP[i][3];
@@ -380,6 +394,9 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
         e->P[i][5] = FP[i][5] + fz * FP[i][7];
         e->P[i][6] = FP[i][6];
         e->P[i][7] = FP[i][7];
+        e->P[i][8] = FP[i][8];
+        e->P[i][9] = FP[i][9];
+        e->P[i][10] = FP[i][10];
         e->P[i][i] += q_diag[i];
         if (e->P[i][i] > 4.0f) e->P[i][i] = 4.0f;
     }
@@ -399,10 +416,11 @@ static inline void ekf_apply_dx(FpvEkf* e, float dx_tot[EKF_DIM]) {
     for (int i = 3; i < 6; i++) dx_tot[i] = clampf(dx_tot[i], -1.5f, 1.5f);
     dx_tot[6] = clampf(dx_tot[6], -0.25f, 0.25f);
     dx_tot[7] = clampf(dx_tot[7], -0.15f, 0.15f);
+    for (int i = 8; i < 11; i++) dx_tot[i] = clampf(dx_tot[i], -0.01f, 0.01f);
 
     for (int i = 0; i < EKF_DIM; i++) {
         e->x[i] += dx_tot[i];
-        if (e->P[i][i] < 1e-5f) e->P[i][i] = 1e-5f;
+        if (e->P[i][i] < 1e-5f && (i < 8 || EKF_MOUNT_CAL)) e->P[i][i] = 1e-5f;
         if (e->P[i][i] > 4.0f) e->P[i][i] = 4.0f;
         for (int j = i + 1; j < EKF_DIM; j++) {
             float sym = 0.5f * (e->P[i][j] + e->P[j][i]);
@@ -414,6 +432,7 @@ static inline void ekf_apply_dx(FpvEkf* e, float dx_tot[EKF_DIM]) {
     e->x[2] = clampf(e->x[2], -2.0f, 6.0f);
     e->x[6] = ekf_wrap_pi(e->x[6]);
     e->x[7] = clampf(e->x[7], 0.65f, 1.45f);
+    for (int i = 8; i < 11; i++) e->x[i] = clampf(e->x[i], -0.12f, 0.12f);
     // Fixed-lag history shift so subsequent delayed updates don't double-count!
     for (int h = 0; h < DRONE_HIST; h++) {
         e->x_hist[h][0] += dx_tot[0];
@@ -423,151 +442,6 @@ static inline void ekf_apply_dx(FpvEkf* e, float dx_tot[EKF_DIM]) {
     }
 }
 
-// Delayed scalar reprojection EKF update from the camera frame captured obs_latency ago.
-static inline void ekf_update_cam(FpvEkf* e, const Target* gates, int num_gates,
-        float cam_pitch_nom_rad, int obs_latency_true, int obs_latency_nom) {
-    int cidx = (e->ring_head - obs_latency_true + DRONE_HIST) % DRONE_HIST;
-    const EkfCamFrame* cf = &e->cam_ring[cidx];
-    if (cf->count <= 0) {
-        e->blind_steps++;
-        return;
-    }
-
-    int hidx = (e->ring_head - obs_latency_nom + DRONE_HIST) % DRONE_HIST;
-    float r_old = e->rpy_hist[hidx][0];
-    float p_old_a = e->rpy_hist[hidx][1];
-    float yaw_raw_old = e->rpy_hist[hidx][2];
-    float cp = cosf(cam_pitch_nom_rad), sp = sinf(cam_pitch_nom_rad);
-
-    // Body -> cam matrix R_bc: row0=(0,-1,0), row1=(sp,0,-cp), row2=(cp,0,sp)
-    float dx_tot[EKF_DIM] = {0};
-    const float R_var = 0.055f * 0.055f; // covers ~4-5 px noise + 2-3 deg mount/roll/pitch err
-    int used = 0;
-
-    for (int g = 0; g < cf->count; g++) {
-        int gid = cf->gate_id[g];
-        if (gid < 0 || gid >= num_gates) continue;
-        const Target* gate = &gates[gid];
-        Vec3 right, up;
-        // Orthonormal gate axes (matches fpv_gate_axes)
-        Vec3 rvec = {gate->normal.y, -gate->normal.x, 0.0f};
-        float rn = norm3(rvec);
-        rvec = rn > 1e-5f ? scalmul3(rvec, 1.0f / rn) : (Vec3){0.0f, -1.0f, 0.0f};
-        Vec3 uvec = {
-            rvec.y * gate->normal.z - rvec.z * gate->normal.y,
-            rvec.z * gate->normal.x - rvec.x * gate->normal.z,
-            rvec.x * gate->normal.y - rvec.y * gate->normal.x,
-        };
-        float un = norm3(uvec);
-        uvec = un > 1e-5f ? scalmul3(uvec, 1.0f / un) : (Vec3){0.0f, 0.0f, 1.0f};
-        right = rvec; up = uvec;
-
-        float gr = gate->radius;
-        Vec3 corners[4] = {
-            add3(sub3(gate->pos, scalmul3(right, gr)), scalmul3(up, gr)),
-            add3(add3(gate->pos, scalmul3(right, gr)), scalmul3(up, gr)),
-            sub3(add3(gate->pos, scalmul3(right, gr)), scalmul3(up, gr)),
-            sub3(sub3(gate->pos, scalmul3(right, gr)), scalmul3(up, gr)),
-        };
-
-        for (int k = 0; k < 4; k++) {
-            // Only fuse corners genuinely inside the camera image (never out-of-frame clamped values).
-            float um = cf->uv[g][2 * k];
-            float vm = cf->uv[g][2 * k + 1];
-            if (fabsf(um) > 0.98f || fabsf(vm) > 0.98f) continue;
-
-            float px = e->x_hist[hidx][0] + dx_tot[0];
-            float py = e->x_hist[hidx][1] + dx_tot[1];
-            float pz = e->x_hist[hidx][2] + dx_tot[2];
-            float yb = e->x_hist[hidx][6] + dx_tot[6];
-            float yaw_old = ekf_wrap_pi(yaw_raw_old - yb);
-
-            float R[9], dR[9];
-            ekf_rpy_to_R(r_old, p_old_a, yaw_old, R, dR);
-
-            // R_cw = R_bc * R^T (world -> cam)
-            // Row 0 of R_bc is (0, -1, 0) -> -col1(R) = (-R[1], -R[4], -R[7])
-            // Row 1 of R_bc is (sp, 0, -cp) -> sp*col0(R) - cp*col2(R)
-            // Row 2 of R_bc is (cp, 0, sp)  -> cp*col0(R) + sp*col2(R)
-            float Rcw[9] = {
-                -R[1], -R[4], -R[7],
-                sp * R[0] - cp * R[2], sp * R[3] - cp * R[5], sp * R[6] - cp * R[8],
-                cp * R[0] + sp * R[2], cp * R[3] + sp * R[5], cp * R[6] + sp * R[8],
-            };
-            float dpx = corners[k].x - px;
-            float dpy = corners[k].y - py;
-            float dpz = corners[k].z - pz;
-            float pcx = Rcw[0] * dpx + Rcw[1] * dpy + Rcw[2] * dpz;
-            float pcy = Rcw[3] * dpx + Rcw[4] * dpy + Rcw[5] * dpz;
-            float pcz = Rcw[6] * dpx + Rcw[7] * dpy + Rcw[8] * dpz;
-            if (pcz < 0.15f) continue;
-
-            float inv_z = 1.0f / pcz;
-            float up_p = (pcx * inv_z) / EKF_TAN_HFOV2;
-            float vp_p = (pcy * inv_z) / EKF_TAN_VFOV2;
-            float ru = um - up_p;
-            float rv = vm - vp_p;
-            float gate_lim = e->blind_steps > 15 ? 1.5f : 0.65f;
-            if (fabsf(ru) > gate_lim || fabsf(rv) > gate_lim) continue;
-
-            // d(pc)/d(yaw_bias) = -(R_bc * dR^T * dp)
-            float dRcw[9] = {
-                -dR[1], -dR[4], -dR[7],
-                sp * dR[0] - cp * dR[2], sp * dR[3] - cp * dR[5], sp * dR[6] - cp * dR[8],
-                cp * dR[0] + sp * dR[2], cp * dR[3] + sp * dR[5], cp * dR[6] + sp * dR[8],
-            };
-            float dpc_yb[3] = {
-                -(dRcw[0] * dpx + dRcw[1] * dpy + dRcw[2] * dpz),
-                -(dRcw[3] * dpx + dRcw[4] * dpy + dRcw[5] * dpz),
-                -(dRcw[6] * dpx + dRcw[7] * dpy + dRcw[8] * dpz),
-            };
-
-            float ju0 = inv_z / EKF_TAN_HFOV2, ju2 = -(pcx * inv_z * inv_z) / EKF_TAN_HFOV2;
-            float jv1 = inv_z / EKF_TAN_VFOV2, jv2 = -(pcy * inv_z * inv_z) / EKF_TAN_VFOV2;
-
-            float h_rows[2][EKF_DIM];
-            memset(h_rows, 0, sizeof(h_rows));
-            for (int c = 0; c < 3; c++) {
-                h_rows[0][c] = -(ju0 * Rcw[c] + ju2 * Rcw[6 + c]);
-                h_rows[1][c] = -(jv1 * Rcw[3 + c] + jv2 * Rcw[6 + c]);
-            }
-            h_rows[0][6] = ju0 * dpc_yb[0] + ju2 * dpc_yb[2];
-            h_rows[1][6] = jv1 * dpc_yb[1] + jv2 * dpc_yb[2];
-
-            float res_v[2] = {ru, rv};
-            for (int r = 0; r < 2; r++) {
-                float Ph[EKF_DIM];
-                float S = R_var;
-                for (int i = 0; i < EKF_DIM; i++) {
-                    float sum = 0.0f;
-                    // Only cols 0,1,2,6 of h_rows are nonzero!
-                    sum = e->P[i][0] * h_rows[r][0] + e->P[i][1] * h_rows[r][1] +
-                          e->P[i][2] * h_rows[r][2] + e->P[i][6] * h_rows[r][6];
-                    Ph[i] = sum;
-                }
-                S += h_rows[r][0] * Ph[0] + h_rows[r][1] * Ph[1] +
-                     h_rows[r][2] * Ph[2] + h_rows[r][6] * Ph[6];
-                if (S < 1e-8f) continue;
-                float invS = 1.0f / S;
-                for (int i = 0; i < EKF_DIM; i++) {
-                    float Ki = Ph[i] * invS;
-                    dx_tot[i] += Ki * res_v[r];
-                    for (int j = 0; j < EKF_DIM; j++) {
-                        e->P[i][j] -= Ki * Ph[j];
-                    }
-                }
-            }
-            used++;
-        }
-    }
-
-    if (used > 0) {
-        ekf_apply_dx(e, dx_tot);
-        e->blind_steps = 0;
-    } else {
-        e->blind_steps++;
-    }
-}
 
 // ---------------------------------------------------------------------------------------
 // Unlabeled detections: a real gate detector outputs bare bright corner points. It does not
@@ -603,54 +477,170 @@ static inline void ekf_gate_corners(const Target* gate, Vec3 corners[4]) {
 // Predicted normalized pixel (u, v) of world point c from the delayed state (px, py, pz,
 // yaw_bias) and delayed attitude, plus the two measurement Jacobian rows (cols 0,1,2,6).
 // Returns 0 if the point is behind / too close to the camera.
-static inline int ekf_corner_model(float px, float py, float pz, float yb,
-        float r_old, float p_old, float yaw_raw_old, float sp, float cp, Vec3 c,
-        float* u_out, float* v_out, float h[2][EKF_DIM]) {
-    float yaw_old = ekf_wrap_pi(yaw_raw_old - yb);
-    float R[9], dR[9];
-    ekf_rpy_to_R(r_old, p_old, yaw_old, R, dR);
-    float Rcw[9] = {
-        -R[1], -R[4], -R[7],
-        sp * R[0] - cp * R[2], sp * R[3] - cp * R[5], sp * R[6] - cp * R[8],
-        cp * R[0] + sp * R[2], cp * R[3] + sp * R[5], cp * R[6] + sp * R[8],
-    };
-    float dpx = c.x - px, dpy = c.y - py, dpz = c.z - pz;
-    float pcx = Rcw[0] * dpx + Rcw[1] * dpy + Rcw[2] * dpz;
-    float pcy = Rcw[3] * dpx + Rcw[4] * dpy + Rcw[5] * dpz;
-    float pcz = Rcw[6] * dpx + Rcw[7] * dpy + Rcw[8] * dpz;
-    if (pcz < 0.15f) return 0;
-    float inv_z = 1.0f / pcz;
-    *u_out = (pcx * inv_z) / EKF_TAN_HFOV2;
-    *v_out = (pcy * inv_z) / EKF_TAN_VFOV2;
-    float dRcw[9] = {
-        -dR[1], -dR[4], -dR[7],
-        sp * dR[0] - cp * dR[2], sp * dR[3] - cp * dR[5], sp * dR[6] - cp * dR[8],
-        cp * dR[0] + sp * dR[2], cp * dR[3] + sp * dR[5], cp * dR[6] + sp * dR[8],
-    };
-    float dpc_yb[3] = {
-        -(dRcw[0] * dpx + dRcw[1] * dpy + dRcw[2] * dpz),
-        -(dRcw[3] * dpx + dRcw[4] * dpy + dRcw[5] * dpz),
-        -(dRcw[6] * dpx + dRcw[7] * dpy + dRcw[8] * dpz),
-    };
-    float ju0 = inv_z / EKF_TAN_HFOV2, ju2 = -(pcx * inv_z * inv_z) / EKF_TAN_HFOV2;
-    float jv1 = inv_z / EKF_TAN_VFOV2, jv2 = -(pcy * inv_z * inv_z) / EKF_TAN_VFOV2;
-    memset(h, 0, 2 * EKF_DIM * sizeof(float));
-    for (int k = 0; k < 3; k++) {
-        h[0][k] = -(ju0 * Rcw[k] + ju2 * Rcw[6 + k]);
-        h[1][k] = -(jv1 * Rcw[3 + k] + jv2 * Rcw[6 + k]);
+// Camera mount offsets used by ekf_corner_model (thread-local; set from the EKF state at the
+// start of every camera update): yaw about body z, extra pitch, roll about the optical axis.
+// Same convention as the simulator's mount error in fpv_project_point.
+static __thread float g_mount[3];
+
+static inline int ekf_cam_point(const float R[9], float sp, float cp, const float m[3],
+        float dpx, float dpy, float dpz, float* u, float* v) {
+    float bx = R[0] * dpx + R[3] * dpy + R[6] * dpz; // body frame: R^T * dp
+    float by = R[1] * dpx + R[4] * dpy + R[7] * dpz;
+    float bz = R[2] * dpx + R[5] * dpy + R[8] * dpz;
+    if (m[0] != 0.0f) {
+        float c = cosf(m[0]), s_ = sinf(m[0]);
+        float nx = c * bx - s_ * by, ny = s_ * bx + c * by;
+        bx = nx; by = ny;
     }
-    h[0][6] = ju0 * dpc_yb[0] + ju2 * dpc_yb[2];
-    h[1][6] = jv1 * dpc_yb[1] + jv2 * dpc_yb[2];
+    float spm = sp, cpm = cp;
+    if (m[1] != 0.0f) {
+        float c = cosf(m[1]), s_ = sinf(m[1]);
+        spm = sp * c + cp * s_;
+        cpm = cp * c - sp * s_;
+    }
+    float pcz = bx * cpm + bz * spm;
+    if (pcz < 0.15f) return 0;
+    float pcx = -by, pcy = bx * spm - bz * cpm;
+    if (m[2] != 0.0f) {
+        float c = cosf(m[2]), s_ = sinf(m[2]);
+        float nx = c * pcx - s_ * pcy, ny = s_ * pcx + c * pcy;
+        pcx = nx; pcy = ny;
+    }
+    *u = (pcx / pcz) / EKF_TAN_HFOV2;
+    *v = (pcy / pcz) / EKF_TAN_VFOV2;
     return 1;
 }
 
+// Predicted normalized pixel (u, v) of world point c from the delayed state (px, py, pz,
+// yaw_bias), delayed attitude and the current mount offsets, plus the measurement Jacobian
+// rows by central finite differences (states 0,1,2 position, 6 yaw bias, 8-10 mount).
+// Returns 0 if the point is behind / too close to the camera.
+static inline int ekf_corner_model(float px, float py, float pz, float yb,
+        float r_old, float p_old, float yaw_raw_old, float sp, float cp, Vec3 c,
+        float* u_out, float* v_out, float h[2][EKF_DIM]) {
+    float R[9];
+    ekf_rpy_to_R(r_old, p_old, ekf_wrap_pi(yaw_raw_old - yb), R, NULL);
+    float m[3] = {g_mount[0], g_mount[1], g_mount[2]};
+    float dpx = c.x - px, dpy = c.y - py, dpz = c.z - pz;
+    if (!ekf_cam_point(R, sp, cp, m, dpx, dpy, dpz, u_out, v_out)) return 0;
+    memset(h, 0, 2 * EKF_DIM * sizeof(float));
+    const float ep = 1e-3f, ea = 3e-4f;
+    float up, vp, um, vm;
+    // position: state +e moves the camera, i.e. dp -e
+    for (int k = 0; k < 3; k++) {
+        float d1[3] = {dpx, dpy, dpz}, d2[3] = {dpx, dpy, dpz};
+        d1[k] -= ep; d2[k] += ep;
+        if (!ekf_cam_point(R, sp, cp, m, d1[0], d1[1], d1[2], &up, &vp) ||
+            !ekf_cam_point(R, sp, cp, m, d2[0], d2[1], d2[2], &um, &vm)) return 0;
+        h[0][k] = (up - um) / (2.0f * ep);
+        h[1][k] = (vp - vm) / (2.0f * ep);
+    }
+    {   // yaw bias: yaw = yaw_raw - yb
+        float Rp[9], Rm[9];
+        ekf_rpy_to_R(r_old, p_old, ekf_wrap_pi(yaw_raw_old - (yb + ea)), Rp, NULL);
+        ekf_rpy_to_R(r_old, p_old, ekf_wrap_pi(yaw_raw_old - (yb - ea)), Rm, NULL);
+        if (!ekf_cam_point(Rp, sp, cp, m, dpx, dpy, dpz, &up, &vp) ||
+            !ekf_cam_point(Rm, sp, cp, m, dpx, dpy, dpz, &um, &vm)) return 0;
+        h[0][6] = (up - um) / (2.0f * ea);
+        h[1][6] = (vp - vm) / (2.0f * ea);
+    }
+    if (EKF_MOUNT_CAL) {
+        for (int k = 0; k < 3; k++) {
+            float m1[3] = {m[0], m[1], m[2]}, m2[3] = {m[0], m[1], m[2]};
+            m1[k] += ea; m2[k] -= ea;
+            if (!ekf_cam_point(R, sp, cp, m1, dpx, dpy, dpz, &up, &vp) ||
+                !ekf_cam_point(R, sp, cp, m2, dpx, dpy, dpz, &um, &vm)) return 0;
+            h[0][8 + k] = (up - um) / (2.0f * ea);
+            h[1][8 + k] = (vp - vm) / (2.0f * ea);
+        }
+    }
+    return 1;
+}
+
+// Dense scalar Kalman helpers (all states).
+static inline void ekf_Ph(float P[EKF_DIM][EKF_DIM], const float h[EKF_DIM], float Ph[EKF_DIM]) {
+    for (int i = 0; i < EKF_DIM; i++) {
+        float acc = 0.0f;
+        for (int j = 0; j < EKF_DIM; j++) acc += P[i][j] * h[j];
+        Ph[i] = acc;
+    }
+}
+static inline float ekf_hPh(const float h[EKF_DIM], const float Ph[EKF_DIM]) {
+    float acc = 0.0f;
+    for (int i = 0; i < EKF_DIM; i++) acc += h[i] * Ph[i];
+    return acc;
+}
+
 static inline float ekf_innov_var(const FpvEkf* e, const float h[EKF_DIM], float R_var) {
-    const int idx[4] = {0, 1, 2, 6};
-    float S = R_var;
-    for (int a = 0; a < 4; a++)
-        for (int b = 0; b < 4; b++)
-            S += h[idx[a]] * e->P[idx[a]][idx[b]] * h[idx[b]];
-    return S;
+    float Ph[EKF_DIM];
+    ekf_Ph((float (*)[EKF_DIM])e->P, h, Ph);
+    return R_var + ekf_hPh(h, Ph);
+}
+
+// Delayed scalar reprojection EKF update from the camera frame captured obs_latency ago.
+static inline void ekf_update_cam(FpvEkf* e, const Target* gates, int num_gates,
+        float cam_pitch_nom_rad, int obs_latency_true, int obs_latency_nom) {
+    int cidx = (e->ring_head - obs_latency_true + DRONE_HIST) % DRONE_HIST;
+    const EkfCamFrame* cf = &e->cam_ring[cidx];
+    if (cf->count <= 0) {
+        e->blind_steps++;
+        return;
+    }
+
+    int hidx = (e->ring_head - obs_latency_nom + DRONE_HIST) % DRONE_HIST;
+    float r_old = e->rpy_hist[hidx][0];
+    float p_old_a = e->rpy_hist[hidx][1];
+    float yaw_raw_old = e->rpy_hist[hidx][2];
+    float cp = cosf(cam_pitch_nom_rad), sp = sinf(cam_pitch_nom_rad);
+
+    // Body -> cam matrix R_bc: row0=(0,-1,0), row1=(sp,0,-cp), row2=(cp,0,sp)
+    float dx_tot[EKF_DIM] = {0};
+    const float R_var = 0.055f * 0.055f; // covers ~4-5 px noise + 2-3 deg mount/roll/pitch err
+    int used = 0;
+
+    for (int k = 0; k < 3; k++) g_mount[k] = EKF_MOUNT_CAL ? e->x[8 + k] : 0.0f;
+    for (int g = 0; g < cf->count; g++) {
+        int gid = cf->gate_id[g];
+        if (gid < 0 || gid >= num_gates) continue;
+        Vec3 corners[4];
+        ekf_gate_corners(&gates[gid], corners);
+        for (int k = 0; k < 4; k++) {
+            // Only fuse corners genuinely inside the camera image (never out-of-frame clamped values).
+            float um = cf->uv[g][2 * k];
+            float vm = cf->uv[g][2 * k + 1];
+            if (fabsf(um) > 0.98f || fabsf(vm) > 0.98f) continue;
+            const float* xh = e->x_hist[hidx];
+            float up_p, vp_p, h_rows[2][EKF_DIM];
+            if (!ekf_corner_model(xh[0] + dx_tot[0], xh[1] + dx_tot[1], xh[2] + dx_tot[2],
+                    xh[6] + dx_tot[6], r_old, p_old_a, yaw_raw_old, sp, cp, corners[k],
+                    &up_p, &vp_p, h_rows)) continue;
+            float ru = um - up_p;
+            float rv = vm - vp_p;
+            float gate_lim = e->blind_steps > 15 ? 1.5f : 0.65f;
+            if (fabsf(ru) > gate_lim || fabsf(rv) > gate_lim) continue;
+            float res_v[2] = {ru, rv};
+            for (int r = 0; r < 2; r++) {
+                float Ph[EKF_DIM];
+                ekf_Ph(e->P, h_rows[r], Ph);
+                float S = R_var + ekf_hPh(h_rows[r], Ph);
+                if (S < 1e-8f) continue;
+                float invS = 1.0f / S;
+                for (int i = 0; i < EKF_DIM; i++) {
+                    float Ki = Ph[i] * invS;
+                    dx_tot[i] += Ki * res_v[r];
+                    for (int j = 0; j < EKF_DIM; j++) e->P[i][j] -= Ki * Ph[j];
+                }
+            }
+            used++;
+        }
+    }
+
+    if (used > 0) {
+        ekf_apply_dx(e, dx_tot);
+        e->blind_steps = 0;
+    } else {
+        e->blind_steps++;
+    }
 }
 
 #define EKF_ASSOC_CHI2 9.21f      // 2-dof 99% gate for a point-to-corner match
@@ -668,6 +658,7 @@ static inline float ekf_innov_var(const FpvEkf* e, const float h[EKF_DIM], float
 
 static inline void ekf_update_cam_unlabeled(FpvEkf* e, const Target* gates, int num_gates,
         float cam_pitch_nom_rad, int obs_latency_true, int obs_latency_nom, EkfAssocStats* st) {
+    for (int k = 0; k < 3; k++) g_mount[k] = EKF_MOUNT_CAL ? e->x[8 + k] : 0.0f;
     int cidx = (e->ring_head - obs_latency_true + DRONE_HIST) % DRONE_HIST;
     const EkfCamFrame* cf = &e->cam_ring[cidx];
     if (cf->npts <= 0) {
@@ -769,10 +760,8 @@ static inline void ekf_update_cam_unlabeled(FpvEkf* e, const Target* gates, int 
         int fused = 0;
         for (int r = 0; r < 2; r++) {
             float Ph[EKF_DIM];
-            for (int i = 0; i < EKF_DIM; i++)
-                Ph[i] = e->P[i][0] * h[r][0] + e->P[i][1] * h[r][1] +
-                        e->P[i][2] * h[r][2] + e->P[i][6] * h[r][6];
-            float S = R_var + h[r][0] * Ph[0] + h[r][1] * Ph[1] + h[r][2] * Ph[2] + h[r][6] * Ph[6];
+            ekf_Ph(e->P, h[r], Ph);
+            float S = R_var + ekf_hPh(h[r], Ph);
             if (S < 1e-8f) continue;
             if (res_v[r] * res_v[r] / S > (e->blind_steps > 15 ? 25.0f : EKF_SCALAR_CHI2)) continue;
             float invS = 1.0f / S;
@@ -1007,9 +996,8 @@ static inline int ekf_fuse_quad(float P[EKF_DIM][EKF_DIM], float dx_tot[EKF_DIM]
         float res_v[2] = {quad[2 * k] - u, quad[2 * k + 1] - v};
         for (int r = 0; r < 2; r++) {
             float Ph[EKF_DIM];
-            for (int i = 0; i < EKF_DIM; i++)
-                Ph[i] = P[i][0] * h[r][0] + P[i][1] * h[r][1] + P[i][2] * h[r][2] + P[i][6] * h[r][6];
-            float S = R_var + h[r][0] * Ph[0] + h[r][1] * Ph[1] + h[r][2] * Ph[2] + h[r][6] * Ph[6];
+            ekf_Ph(P, h[r], Ph);
+            float S = R_var + ekf_hPh(h[r], Ph);
             if (S < 1e-8f) continue;
             if (res_v[r] * res_v[r] / S > scalar_gate) continue;
             float invS = 1.0f / S;
@@ -1045,6 +1033,7 @@ static inline int ekf_fuse_quad(float P[EKF_DIM][EKF_DIM], float dx_tot[EKF_DIM]
 
 static inline void ekf_update_cam_quads(FpvEkf* e, const Target* gates, int num_gates,
         float cam_pitch_nom_rad, int obs_latency_true, int obs_latency_nom, EkfAssocStats* st) {
+    for (int k = 0; k < 3; k++) g_mount[k] = EKF_MOUNT_CAL ? e->x[8 + k] : 0.0f;
     int cidx = (e->ring_head - obs_latency_true + DRONE_HIST) % DRONE_HIST;
     const EkfCamFrame* cf = &e->cam_ring[cidx];
     memset(&e->diag, 0, sizeof(e->diag));
@@ -1433,6 +1422,7 @@ static inline int ekf_consensus(const EkfCamFrame* cf, const int* usable, const 
 
 static inline void ekf_update_cam_ransac(FpvEkf* e, const Target* gates, int num_gates,
         float cam_pitch_nom_rad, int obs_latency_true, int obs_latency_nom, EkfAssocStats* st) {
+    for (int k = 0; k < 3; k++) g_mount[k] = EKF_MOUNT_CAL ? e->x[8 + k] : 0.0f;
     int cidx = (e->ring_head - obs_latency_true + DRONE_HIST) % DRONE_HIST;
     const EkfCamFrame* cf = &e->cam_ring[cidx];
     memset(&e->diag, 0, sizeof(e->diag));

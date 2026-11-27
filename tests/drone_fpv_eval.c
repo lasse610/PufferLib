@@ -40,7 +40,7 @@ typedef struct {
     double first_crash;                // crashes before the first gate
     double err_t[8], err_tn[8];        // EKF error by time since spawn (0-10-20-40-80-160-320-640+ ticks)
     double ang_t[8];                   // EKF attitude (roll/pitch) error by time since spawn, deg
-    double age_err[6], age_n[6], age_rate[6], tk_app[41], tk_mod[41], tk_shrpm[41], tk_fratio[41], fr_bin[6], fr_bin_n[6], fr_abs, fr_n, tk_dz[41], tk_fused[41], tk_pz[41], tk_pv[41], tk_n[41], tk_dvz[41], tk_vz[41], tk_cmd0[41], tk_thr[41], tk_strue[41], tk_az[41], tk_rpm[41];
+    double mnt_t[8][3], mnt0_t[8][3], age_err[6], age_n[6], age_rate[6], tk_app[41], tk_mod[41], tk_shrpm[41], tk_fratio[41], fr_bin[6], fr_bin_n[6], fr_abs, fr_n, tk_dz[41], tk_fused[41], tk_pz[41], tk_pv[41], tk_n[41], tk_dvz[41], tk_vz[41], tk_cmd0[41], tk_thr[41], tk_strue[41], tk_az[41], tk_rpm[41];
     double zerr_t[8], hxy_t[8], verr_t[8], vz_t[8], thr_t[8], yaw_t[8]; // more per-time-bin detail
     // Snapshot when the EKF error first crosses 50 cm in an episode
     double x_roll, x_pitch, x_rollbig, x_pitchbig, h_rollbig, h_pitchbig, x_n, x_blind, x_blind15, x_speed, x_omega, x_tilt, x_verr, x_gatedist, x_len, x_thr;
@@ -183,6 +183,14 @@ int main(int argc, char** argv) {
                         ekf_quat_to_rpy(d->state.quat, &tr, &tp, &ty);
                         float da = sqrtf((e->rpy_cur[0] - tr) * (e->rpy_cur[0] - tr) + (e->rpy_cur[1] - tp) * (e->rpy_cur[1] - tp));
                         S.err_t[b] += err; S.ang_t[b] += da * 57.2958f; S.err_tn[b] += 1.0;
+                        {   // camera mount: true error (yaw, pitch, roll) vs EKF estimate (states 8, 9, 10)
+                            float tru[3] = {env.fpv_cam_err[3 * i + 0], env.fpv_cam_pitch_rad[i] - env.fpv_cam_pitch * ((float)M_PI / 180.0f),
+                                            env.fpv_cam_err[3 * i + 1]};
+                            for (int k = 0; k < 3; k++) {
+                                S.mnt_t[b][k] += fabsf(e->x[8 + k] - tru[k]) * 57.2958f;
+                                S.mnt0_t[b][k] += fabsf(tru[k]) * 57.2958f;
+                            }
+                        }
                         if (d->episode_length > 100) { int ag = e->crsf_age < 5 ? e->crsf_age : 5;
                             S.age_err[ag] += da * 57.2958f; S.age_n[ag] += 1;
                             S.age_rate[ag] += sqrtf(d->state.omega.x * d->state.omega.x + d->state.omega.y * d->state.omega.y) * 57.2958f; }
@@ -267,6 +275,13 @@ int main(int argc, char** argv) {
             S.tk_cmd0[k] / n, S.tk_thr[k] / n, S.tk_strue[k] / n); }
     printf("  thrust model (after 1 s): mean |f_pred*scale/f_true - 1| = %.3f; raw f_pred/f_true by throttle cmd bin [-1..1]:", S.fr_abs / fmax(S.fr_n, 1));
     for (int b = 0; b < 5; b++) if (S.fr_bin_n[b] > 0) printf(" %.3f(n=%.0f)", S.fr_bin[b] / S.fr_bin_n[b], S.fr_bin_n[b]);
+    printf("\n  camera mount error yaw/pitch/roll deg, uncalibrated -> EKF, by time since spawn:");
+    { const char* lab[8] = {"0-9", "10-19", "20-39", "40-79", "80-159", "160-319", "320-639", "640+"};
+      for (int b = 0; b < 8; b += 2) if (S.err_tn[b] > 0) { double n = S.err_tn[b];
+          printf("  %s: %.2f/%.2f/%.2f -> %.2f/%.2f/%.2f", lab[b], S.mnt0_t[b][0] / n, S.mnt0_t[b][1] / n, S.mnt0_t[b][2] / n,
+              S.mnt_t[b][0] / n, S.mnt_t[b][1] / n, S.mnt_t[b][2] / n); }
+      if (S.err_tn[7] > 0) { double n = S.err_tn[7]; printf("  640+: %.2f/%.2f/%.2f -> %.2f/%.2f/%.2f", S.mnt0_t[7][0] / n, S.mnt0_t[7][1] / n,
+          S.mnt0_t[7][2] / n, S.mnt_t[7][0] / n, S.mnt_t[7][1] / n, S.mnt_t[7][2] / n); } }
     printf("\n  roll/pitch error by ticks since CRSF fusion (after 1 s):");
     for (int a = 0; a < 6; a++) if (S.age_n[a] > 0) printf("  %d: %.2f deg", a, S.age_err[a] / S.age_n[a]);
     printf("\n  gates-per-episode histogram:");
