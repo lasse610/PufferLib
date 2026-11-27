@@ -16,6 +16,7 @@
 #include "dronelib.h"
 
 #define EKF_DIM 8
+#define EKF_PITCH_LIM 1.50f // rad; ZYX Euler pitch kept off +-90 deg (roll wraps freely)
 #ifndef EKF_DPOS_CLAMP
 #define EKF_DPOS_CLAMP 0.4f  // max position correction from one camera frame (m)
 #endif
@@ -225,12 +226,14 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
         float dph = p_ + (q_ * sph + r_ * cph) * tth;
         float dth = q_ * cph - r_ * sph;
         float dps = (q_ * sph + r_ * cph) / cth;
-        e->rpy_cur[0] = clampf(ph + dph * dt, -1.45f, 1.45f);
-        e->rpy_cur[1] = clampf(th + dth * dt, -1.45f, 1.45f);
+        // Roll wraps (FPV quads bank past 90 deg in tight turns); pitch stays off the ZYX
+        // singularity at +-90 deg.
+        e->rpy_cur[0] = ekf_wrap_pi(ph + dph * dt);
+        e->rpy_cur[1] = clampf(th + dth * dt, -EKF_PITCH_LIM, EKF_PITCH_LIM);
         e->rpy_cur[2] = ekf_wrap_pi(e->rpy_cur[2] + dps * dt);
     } else {
-        e->rpy_cur[0] = clampf(e->rpy_cur[0] + e->omega_est[0] * dt, -1.45f, 1.45f);
-        e->rpy_cur[1] = clampf(e->rpy_cur[1] + e->omega_est[1] * dt, -1.45f, 1.45f);
+        e->rpy_cur[0] = ekf_wrap_pi(e->rpy_cur[0] + e->omega_est[0] * dt);
+        e->rpy_cur[1] = clampf(e->rpy_cur[1] + e->omega_est[1] * dt, -EKF_PITCH_LIM, EKF_PITCH_LIM);
         e->rpy_cur[2] = ekf_wrap_pi(e->rpy_cur[2] + e->omega_est[2] * dt);
     }
 
@@ -239,15 +242,15 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
     if (e->crsf_valid[csrc]) {
         // Blend toward CRSF attitude (compensates roll/pitch drift completely; yaw drift
         // is tracked by x[6] = yaw_bias during camera updates).
-        float dr = e->crsf_ring[csrc][0] - e->rpy_hist[csrc][0];
+        float dr = ekf_wrap_pi(e->crsf_ring[csrc][0] - e->rpy_hist[csrc][0]);
         float dp = e->crsf_ring[csrc][1] - e->rpy_hist[csrc][1];
         float dy = ekf_wrap_pi(e->crsf_ring[csrc][2] - e->rpy_hist[csrc][2]);
-        e->rpy_cur[0] = clampf(e->rpy_cur[0] + 0.65f * dr, -1.45f, 1.45f);
-        e->rpy_cur[1] = clampf(e->rpy_cur[1] + 0.65f * dp, -1.45f, 1.45f);
+        e->rpy_cur[0] = ekf_wrap_pi(e->rpy_cur[0] + 0.65f * dr);
+        e->rpy_cur[1] = clampf(e->rpy_cur[1] + 0.65f * dp, -EKF_PITCH_LIM, EKF_PITCH_LIM);
         e->rpy_cur[2] = ekf_wrap_pi(e->rpy_cur[2] + 0.65f * dy);
         for (int h = 0; h < DRONE_HIST; h++) {
-            e->rpy_hist[h][0] = clampf(e->rpy_hist[h][0] + 0.65f * dr, -1.45f, 1.45f);
-            e->rpy_hist[h][1] = clampf(e->rpy_hist[h][1] + 0.65f * dp, -1.45f, 1.45f);
+            e->rpy_hist[h][0] = ekf_wrap_pi(e->rpy_hist[h][0] + 0.65f * dr);
+            e->rpy_hist[h][1] = clampf(e->rpy_hist[h][1] + 0.65f * dp, -EKF_PITCH_LIM, EKF_PITCH_LIM);
             e->rpy_hist[h][2] = ekf_wrap_pi(e->rpy_hist[h][2] + 0.65f * dy);
         }
     }

@@ -40,6 +40,9 @@ typedef struct {
     double first_crash;                // crashes before the first gate
     double err_t[8], err_tn[8];        // EKF error by time since spawn (0-10-20-40-80-160-320-640+ ticks)
     double ang_t[8];                   // EKF attitude (roll/pitch) error by time since spawn, deg
+    // Snapshot when the EKF error first crosses 50 cm in an episode
+    double x_roll, x_pitch, x_rollbig, x_pitchbig, h_rollbig, h_pitchbig, x_n, x_blind, x_blind15, x_speed, x_omega, x_tilt, x_verr, x_gatedist, x_len, x_thr;
+    double h_n, h_blind, h_speed, h_omega, h_tilt, h_verr;  // healthy reference (err < 15 cm)
 } Stats;
 static int tbin(int len) { int b = 0, edge = 10; while (b < 7 && len >= edge) { b++; edge *= 2; } return b; }
 
@@ -151,6 +154,26 @@ int main(int argc, char** argv) {
                     FpvEkf* e = &env.ekf[i];
                     float err = norm3(sub3((Vec3){e->x[0], e->x[1], e->x[2]}, d->state.pos));
                     S.err_sum += err; S.err_n += 1.0;
+                    {
+                        float tr2, tp2, ty2;
+                        ekf_quat_to_rpy(d->state.quat, &tr2, &tp2, &ty2);
+                        float tilt = acosf(fminf(1.0f, cosf(tr2) * cosf(tp2))) * 57.2958f;
+                        float spd = norm3(d->state.vel), om = norm3(d->state.omega) * 57.2958f;
+                        float verr = norm3(sub3((Vec3){e->x[3], e->x[4], e->x[5]}, d->state.vel));
+                        if (emax[i] <= 0.5f && err > 0.5f) {
+                            float gd = 1e9f;
+                            for (int k = 0; k < fc->num_gates; k++) gd = fminf(gd, norm3(sub3(fs->gates[k].pos, d->state.pos)));
+                            S.x_n += 1; S.x_blind += e->blind_steps; S.x_blind15 += e->blind_steps > 15;
+                            S.x_speed += spd; S.x_omega += om; S.x_tilt += tilt; S.x_verr += verr;
+                            S.x_gatedist += gd; S.x_len += d->episode_length; S.x_thr += fabsf(e->x[7] - 1.0f);
+                            S.x_roll += fabsf(tr2) * 57.2958f; S.x_pitch += fabsf(tp2) * 57.2958f;
+                            S.x_rollbig += fabsf(tr2) > 1.45f; S.x_pitchbig += fabsf(tp2) > 1.40f;
+                        } else if (err < 0.15f) {
+                            S.h_n += 1; S.h_blind += e->blind_steps; S.h_speed += spd; S.h_omega += om;
+                            S.h_tilt += tilt; S.h_verr += verr;
+                            S.h_rollbig += fabsf(tr2) > 1.45f; S.h_pitchbig += fabsf(tp2) > 1.40f;
+                        }
+                    }
                     if (err > emax[i]) emax[i] = err;
                     {
                         int b = tbin(d->episode_length);
@@ -188,6 +211,16 @@ int main(int argc, char** argv) {
     { const char* lab[8] = {"0-9", "10-19", "20-39", "40-79", "80-159", "160-319", "320-639", "640+"};
       for (int b = 0; b < 8; b++) if (S.err_tn[b] > 0) printf("  %s: %.1f/%.1f", lab[b], 100 * S.err_t[b] / S.err_tn[b], S.ang_t[b] / S.err_tn[b]); }
     printf("\n");
+    if (S.x_n > 0 && S.h_n > 0)
+        printf("  at first >50 cm (n=%.0f) vs healthy: blind %.1f vs %.1f ticks (blind>150ms %.0f%%), speed %.2f vs %.2f m/s,\n"
+               "    rate %.0f vs %.0f deg/s, tilt %.0f vs %.0f deg, vel err %.2f vs %.2f m/s, nearest gate %.2f m, t=%.1f s, |thrust_scale-1| %.2f\n",
+            S.x_n, S.x_blind / S.x_n, S.h_blind / S.h_n, 100 * S.x_blind15 / S.x_n, S.x_speed / S.x_n, S.h_speed / S.h_n,
+            S.x_omega / S.x_n, S.h_omega / S.h_n, S.x_tilt / S.x_n, S.h_tilt / S.h_n, S.x_verr / S.x_n, S.h_verr / S.h_n,
+            S.x_gatedist / S.x_n, 0.01 * S.x_len / S.x_n, S.x_thr / S.x_n);
+    if (S.x_n > 0)
+        printf("  at first >50 cm: |roll| %.0f deg, |pitch| %.0f deg; roll beyond EKF clamp (83 deg) %.0f%% (healthy %.1f%%), pitch > 80 deg %.0f%% (healthy %.1f%%)\n",
+            S.x_roll / S.x_n, S.x_pitch / S.x_n, 100 * S.x_rollbig / S.x_n, 100 * S.h_rollbig / fmax(S.h_n, 1),
+            100 * S.x_pitchbig / S.x_n, 100 * S.h_pitchbig / fmax(S.h_n, 1));
     printf("  gates-per-episode histogram:");
     for (int g = 0; g < 40; g++) if (S.gates_hist[g] > 0) printf(" %d:%.0f", g, S.gates_hist[g]);
     printf("\n");
