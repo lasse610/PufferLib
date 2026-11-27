@@ -291,6 +291,19 @@ __device__ __forceinline__ void block_reduce_sum(
 
 // Algo + sweeps only depend on basic tensor types and utilities
 #include "algo.cu"
+
+// Projection of the continuous-action log-std parameters into a sane range. Without it the
+// noise can collapse (std ~0.08 -> tiny mean changes give huge PPO ratios and blow-ups) or
+// explode to the hard clamp (std ~7 on [-1, 1] actions -> pure noise, no learning).
+__global__ void clamp_logstd_kernel(float* x, int n, float lo, float hi) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float v = x[i];
+        if (isnan(v)) v = 0.5f * (lo + hi);
+        x[i] = fminf(hi, fmaxf(lo, v));
+    }
+}
+
 #include "protein.cu"
 
 typedef struct {
@@ -311,6 +324,8 @@ typedef struct {
     float vf_clip_coef;
     float vf_coef;
     float ent_coef;
+    float logstd_min;   // continuous actions: log-std parameter projected into
+    float logstd_max;   // [logstd_min, logstd_max] after every optimizer step
     float min_ent_coef_ratio;
     bool anneal_ent_coef;
     float gamma;
@@ -1558,6 +1573,13 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
         }
         muon_step(&pufferl->muon, primary->master_weights,
             pufferl->grad, hypers->max_grad_norm, stream);
+        if (pufferl->is_continuous && dw_train->continuous &&
+                (hypers->logstd_min > -19.999f || hypers->logstd_max < 1.999f)) {
+            long off = (long)(dw_train->logstd.data - primary->param.data);
+            int n_ls = (int)numel(dw_train->logstd.shape);
+            clamp_logstd_kernel<<<1, 64, 0, stream>>>(primary->master_weights.data + off,
+                n_ls, hypers->logstd_min, hypers->logstd_max);
+        }
         if (USE_BF16) {
             int n = numel(primary->param.shape);
             cast<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(
@@ -1796,6 +1818,8 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         .vf_clip_coef = puf_ini_get(ini, "train", "vf_clip_coef"),
         .vf_coef = puf_ini_get(ini, "train", "vf_coef"),
         .ent_coef = puf_ini_get(ini, "train", "ent_coef"),
+        .logstd_min = (float)puf_ini_get(ini, "train", "logstd_min"),
+        .logstd_max = (float)puf_ini_get(ini, "train", "logstd_max"),
         .min_ent_coef_ratio = puf_ini_get(ini, "train", "min_ent_coef_ratio"),
         .anneal_ent_coef = puf_ini_get(ini, "train", "anneal_ent_coef") != 0,
         .gamma = puf_ini_get(ini, "train", "gamma"),
