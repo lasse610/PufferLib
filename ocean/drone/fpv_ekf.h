@@ -1199,6 +1199,12 @@ static inline void ekf_update_cam_quads(FpvEkf* e, const Target* gates, int num_
 #ifndef EKF_RANSAC_CAND_PER_Q
 #define EKF_RANSAC_CAND_PER_Q 3
 #endif
+#ifndef EKF_LONE_R_MULT
+#define EKF_LONE_R_MULT 1.0f  // measurement variance multiplier when only ONE gate supports the update
+#endif
+#ifndef EKF_TRUST_SIGMA
+#define EKF_TRUST_SIGMA 0.0f  // if > 0: 'small' correction = |dx| <= this * sigma_pos (else EKF_TRUST_DX)
+#endif
 #ifndef EKF_RANSAC_GEN_NV
 #define EKF_RANSAC_GEN_NV 3
 #endif
@@ -1242,8 +1248,34 @@ static inline void ekf_predict_outlines(const Target* gates, int ng, float px, f
     }
 }
 
+#ifndef EKF_SHAPE_STD
+#define EKF_SHAPE_STD 0.04f // if > 0: split fit into common shift (loose) + shape (this tight std)
+#endif
+// Attitude error moves all corners of an outline together; a wrong object shows up as a
+// wrong SHAPE/SIZE. Common-mode residual uses var_common, the rest var_shape.
+static inline float ekf_outline_cost_split(const EkfCamFrame* cf, int q, const EkfPredOutline* po,
+        int sh, float var_common, float var_shape) {
+    float ru[4], rv[4], mu = 0.0f, mv = 0.0f;
+    int n = 0;
+    for (int k = 0; k < 4; k++) {
+        if (!cf->qvalid[q][k]) continue;
+        int j = (k + sh) & 3;
+        ru[n] = cf->quad[q][2 * k] - po->u[j];
+        rv[n] = cf->quad[q][2 * k + 1] - po->v[j];
+        mu += ru[n]; mv += rv[n]; n++;
+    }
+    if (n == 0) return 1e30f;
+    mu /= n; mv /= n;
+    float shape = 0.0f;
+    for (int k = 0; k < n; k++) shape += (ru[k] - mu) * (ru[k] - mu) + (rv[k] - mv) * (rv[k] - mv);
+    // common: n corners share it -> mean has var var_common (attitude) ; scale to n-corner chi2 units
+    return (mu * mu + mv * mv) * (float)n / (var_common + var_shape) + shape / var_shape;
+}
+
 static inline float ekf_outline_cost(const EkfCamFrame* cf, int q, const EkfPredOutline* po, int sh,
         float inv_var) {
+    if (EKF_SHAPE_STD > 0.0f)
+        return ekf_outline_cost_split(cf, q, po, sh, 1.0f / inv_var, EKF_SHAPE_STD * EKF_SHAPE_STD);
     float cost = 0.0f;
     for (int k = 0; k < 4; k++) {
         if (!cf->qvalid[q][k]) continue;
@@ -1377,8 +1409,10 @@ static inline void ekf_update_cam_ransac(FpvEkf* e, const Target* gates, int num
             }
             if (bs > lost_mult * ekf_chi2_99(2 * nvq[q])) continue;
             // insert into top-K
-            int pos = nc < EKF_RANSAC_CAND_PER_Q ? nc++ : EKF_RANSAC_CAND_PER_Q - 1;
-            if (pos == EKF_RANSAC_CAND_PER_Q - 1 && nc == EKF_RANSAC_CAND_PER_Q && bs >= cbest[pos]) continue;
+            int pos;
+            if (nc < EKF_RANSAC_CAND_PER_Q) pos = nc++;
+            else if (bs < cbest[EKF_RANSAC_CAND_PER_Q - 1]) pos = EKF_RANSAC_CAND_PER_Q - 1;
+            else continue;
             cbest[pos] = bs; cg[pos] = g; cs[pos] = bsh;
             while (pos > 0 && cbest[pos - 1] > cbest[pos]) {
                 float tc = cbest[pos]; cbest[pos] = cbest[pos - 1]; cbest[pos - 1] = tc;
@@ -1418,7 +1452,10 @@ static inline void ekf_update_cam_ransac(FpvEkf* e, const Target* gates, int num
     for (int g = 0; g < 16; g++) if (++e->cand_age[g] > EKF_CAND_MAXAGE) e->cand_cnt[g] = 0;
     int accept = hsup[best] > 0;
     if (accept && best > 0) {
-        int big = lost || best_mag > EKF_TRUST_DX;
+        float trust = EKF_TRUST_DX;
+        if (EKF_TRUST_SIGMA > 0.0f)
+            trust = fminf(EKF_TRUST_DX, EKF_TRUST_SIGMA * sqrtf(e->P[0][0] + e->P[1][1] + e->P[2][2]));
+        int big = lost || best_mag > trust;
         if (big && hng[best] < 2) {
             int g = hgate[best];
             float dd = 0.0f;
@@ -1450,8 +1487,9 @@ static inline void ekf_update_cam_ransac(FpvEkf* e, const Target* gates, int num
         for (int a = 0; a < no; a++) {
             int q = order[a], g = in_gate_h[best][q];
             // shift relative to the prior prediction ordering (same gate geometry)
+            float rv = hng[best] < 2 ? EKF_LONE_R_MULT * R_var : R_var;
             int fz = ekf_fuse_quad(e->P, dx_tot, xh, r_old, p_old, yaw_raw_old, sp, cp, cf->quad[q],
-                cf->qvalid[q], in_shift_h[best][q], po0[g].w, R_var, lost ? 25.0f : EKF_SCALAR_CHI2);
+                cf->qvalid[q], in_shift_h[best][q], po0[g].w, rv, lost ? 25.0f : EKF_SCALAR_CHI2);
             if (!fz) { qout[q] = EKF_Q_SCALAR; continue; }
             used++;
             if (cf->quad_truth[q] == g) qout[q] = EKF_Q_FUSED_OK;

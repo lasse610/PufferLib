@@ -167,6 +167,7 @@ int main(int argc, char** argv) {
         {"L2 color, misses, no clutter", 2, 0.015f, 0.05f, 0.15f, 0.0f, 0.0f, 0.04f, 1, 0.00f, 0.90f},
         {"L3 color + 3 clutter",         2, 0.015f, 0.05f, 0.15f, 3.0f, 0.0f, 0.04f, 1, 0.00f, 0.90f},
         {"R1 static clutter x8",         2, 0.015f, 0.05f, 0.15f, 0.0f, 0.0f, 0.04f, 0, 0, 0, 8, 0},
+        {"R2 static x8 + 2 fake gates",  2, 0.015f, 0.05f, 0.15f, 0.0f, 0.0f, 0.04f, 0, 0, 0, 8, 2},
         {"Q-B clean (again)",            2, 0.015f, 0.05f, 0.00f, 0.0f, 0.0f, 0.04f},
     };
     const char* only = argc > 1 ? argv[1] : NULL;
