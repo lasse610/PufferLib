@@ -1,0 +1,173 @@
+// Deterministic evaluation of a trained FPV-race checkpoint against the C environment.
+//
+// Same config path as training (config/default.ini + config/drone.ini + CLI overrides), the
+// policy's mean action (no exploration noise), fresh held-out tracks (seeds the trainer
+// never used), and per-episode accounting the training log does not give:
+//   gates / laps per episode, how each episode ended (floor, ceiling, wall, gate frame,
+//   timeout), speed, and EKF position error (mean, and episodes that ever exceed 0.5 m).
+//
+// Build (repo root, Linux):
+//   gcc -O2 -w -DPLATFORM_DESKTOP -I. -Isrc -Ivendor -Iocean/drone \
+//       -Iraylib-5.5_linux_amd64/include tests/drone_fpv_eval.c \
+//       raylib-5.5_linux_amd64/lib/libraylib.a -lGL -lm -lpthread -ldl -o drone_fpv_eval
+// Usage:
+//   ./drone_fpv_eval <checkpoint.bin> [--tracks=N] [--drones=N] [--steps=N] [--seed=N]
+//                    [--env.key=value ...]   (pass the SAME --env.* overrides as training)
+#include "drone.h"
+#include "puffercpu.c"
+
+static int al8(int n) { return (n + 7) & ~7; }
+// Float count of a continuous-action PufferNet checkpoint (see puffercpu.c layout).
+static int net_floats(int obs, int hidden, int layers, int nact) {
+    int n = al8(hidden * obs);
+    n = al8(n + (nact + 1) * hidden);
+    n = al8(n + nact);
+    for (int l = 0; l < layers; l++) n = al8(n + 3 * hidden * hidden);
+    return n;
+}
+
+enum { END_FLOOR, END_CEIL, END_WALL, END_GATE, END_TIMEOUT, END_N };
+static const char* END_NAME[END_N] = {"floor", "ceiling", "wall", "gate frame / backwards", "timeout"};
+
+typedef struct {
+    double eps, gates, laps1, laps2, laps3, speed, end[END_N];
+    double err_sum, err_n, eps_err50;
+    double gates_hist[40];
+    double end_err[END_N];      // EKF position error at the last pre-end step, per end type
+    double zero_len, zero_n;    // episodes that never passed a gate: mean length
+    double first_gate_t, first_gate_n; // time to first gate
+} Stats;
+
+int main(int argc, char** argv) {
+    if (argc < 2) { fprintf(stderr, "usage: %s ckpt.bin [--tracks=N] [--env.k=v ...]\n", argv[0]); return 1; }
+    const char* ckpt = argv[1];
+    int tracks = 32, drones = 32, steps = -1;
+    unsigned int seed0 = 900001u; // held-out: training seeds the env rng from small integers
+    char* ini_argv[256];
+    int ini_argc = 0;
+    for (int i = 2; i < argc && ini_argc < 256; i++) {
+        if (!strncmp(argv[i], "--tracks=", 9)) tracks = atoi(argv[i] + 9);
+        else if (!strncmp(argv[i], "--drones=", 9)) drones = atoi(argv[i] + 9);
+        else if (!strncmp(argv[i], "--steps=", 8)) steps = atoi(argv[i] + 8);
+        else if (!strncmp(argv[i], "--seed=", 7)) seed0 = (unsigned)atoi(argv[i] + 7);
+        else ini_argv[ini_argc++] = argv[i];
+    }
+    Ini ini = {0};
+    puf_ini_load_env(&ini, "drone", ini_argc, ini_argv);
+    int hidden = (int)puf_ini_get(&ini, "policy", "hidden_size");
+    int layers = (int)puf_ini_get(&ini, "policy", "num_layers");
+    Weights* w = load_weights(ckpt);
+    if (!w) { fprintf(stderr, "cannot read %s\n", ckpt); return 1; }
+    int act_sizes[] = ACT_SIZES;
+    int need = net_floats(OBS_SIZE, hidden, layers, NUM_ATNS);
+    int have = w->size - 7;
+    if (!(need - have <= 7 && have <= need)) {
+        fprintf(stderr, "checkpoint size %d floats does not match net (need %d, hidden %d layers %d)\n",
+            have, need, hidden, layers);
+        return 1;
+    }
+    Dict* env_sec = puf_ini_section(&ini, "env", 0);
+    dict_set(env_sec, "num_drones", drones);
+
+    Stats S;
+    memset(&S, 0, sizeof(S));
+    for (int tr = 0; tr < tracks; tr++) {
+        DroneEnv env = {0};
+        env.rng = seed0 + 7919u * (unsigned)tr;
+        puf_init(&env, env_sec);
+        int n = env.num_agents;
+        float* obs = calloc((size_t)n * OBS_SIZE, sizeof(float));
+        float* act = calloc((size_t)n * NUM_ATNS, sizeof(float));
+        float* rew = calloc(n, sizeof(float));
+        float* term = calloc(n, sizeof(float));
+        for (int i = 0; i < n; i++) {
+            env.agents[i].observations = obs + i * OBS_SIZE;
+            env.agents[i].actions = act + i * NUM_ATNS;
+            env.agents[i].rewards = rew + i;
+            env.agents[i].terminals = term + i;
+        }
+        puf_reset(&env);
+        w->idx = 0;
+        PufferNet* net = make_puffernet(w, n, OBS_SIZE, hidden, layers, act_sizes, NUM_ATNS);
+        const FpvRaceConfig* fc = (const FpvRaceConfig*)env.task_config;
+        const FpvRaceState* fs = (const FpvRaceState*)env.task_state;
+        int T = steps > 0 ? steps : 3 * fc->horizon;
+        Vec3* ppos = calloc(n, sizeof(Vec3));
+        Vec3* pvel = calloc(n, sizeof(Vec3));
+        int* pgates = calloc(n, sizeof(int));
+        int* plen = calloc(n, sizeof(int));
+        float* vsum = calloc(n, sizeof(float));
+        float* emax = calloc(n, sizeof(float));
+        float* eprev = calloc(n, sizeof(float));
+        int* firstg = calloc(n, sizeof(int));
+        float* zero_term = calloc(n, sizeof(float));
+        for (int t = 0; t < T; t++) {
+            forward_puffernet(net, obs, act, NULL, t == 0 ? zero_term : term);
+            puf_step(&env);
+            for (int i = 0; i < n; i++) {
+                Drone* d = &env.drones[i];
+                int ended = d->episode_length < plen[i] || (term[i] > 0.5f);
+                if (ended && plen[i] > 0) {
+                    // classify from the last pre-reset state, extrapolated one step
+                    Vec3 p = add3(ppos[i], scalmul3(pvel[i], ACTION_DT));
+                    float r = 0.05f + 0.03f;
+                    int e;
+                    if (plen[i] + 1 >= fc->horizon) e = END_TIMEOUT;
+                    else if (p.z < r) e = END_FLOOR;
+                    else if (p.z > fc->room_z - r) e = END_CEIL;
+                    else if (fabsf(p.x) > 0.5f * fc->room_x - r || fabsf(p.y) > 0.5f * fc->room_y - r) e = END_WALL;
+                    else e = END_GATE;
+                    S.end[e] += 1.0;
+                    S.end_err[e] += eprev[i];
+                    S.eps += 1.0;
+                    int g = pgates[i];
+                    if (g == 0) { S.zero_len += plen[i]; S.zero_n += 1.0; }
+                    S.gates += g;
+                    S.gates_hist[g < 39 ? g : 39] += 1.0;
+                    S.laps1 += g >= fc->num_gates;
+                    S.laps2 += g >= 2 * fc->num_gates;
+                    S.laps3 += g >= 3 * fc->num_gates;
+                    S.speed += vsum[i] / (float)plen[i];
+                    S.eps_err50 += emax[i] > 0.5f;
+                    vsum[i] = 0.0f; emax[i] = 0.0f;
+                }
+                ppos[i] = d->state.pos;
+                pvel[i] = d->state.vel;
+                if (fs->gates_passed[i] == 1 && pgates[i] == 0 && d->episode_length > 0) {
+                    S.first_gate_t += d->episode_length; S.first_gate_n += 1.0;
+                }
+                pgates[i] = fs->gates_passed[i];
+                plen[i] = d->episode_length;
+                vsum[i] += norm3(d->state.vel);
+                if (env.obs_mode == 2 && d->episode_length > 1) {
+                    FpvEkf* e = &env.ekf[i];
+                    float err = norm3(sub3((Vec3){e->x[0], e->x[1], e->x[2]}, d->state.pos));
+                    S.err_sum += err; S.err_n += 1.0;
+                    if (err > emax[i]) emax[i] = err;
+                    eprev[i] = err;
+                }
+            }
+        }
+        free_puffernet(net);
+        puf_close(&env);
+        free(obs); free(act); free(rew); free(term); free(ppos); free(pvel); free(pgates);
+        free(plen); free(vsum); free(emax); free(zero_term); free(eprev); free(firstg);
+    }
+    double E = S.eps > 0 ? S.eps : 1.0;
+    printf("EVAL %s\n  episodes %.0f (%d tracks x %d drones), deterministic policy, held-out tracks\n", ckpt, S.eps, tracks, drones);
+    printf("  gates/episode %.2f   >=1 lap %.1f%%   >=2 laps %.1f%%   >=3 laps %.1f%%   speed %.2f m/s\n",
+        S.gates / E, 100 * S.laps1 / E, 100 * S.laps2 / E, 100 * S.laps3 / E, S.speed / E);
+    printf("  episode ends:");
+    for (int k = 0; k < END_N; k++) printf("  %s %.1f%%", END_NAME[k], 100 * S.end[k] / E);
+    printf("\n  EKF error at episode end:");
+    for (int k = 0; k < END_N; k++) if (S.end[k] > 0) printf("  %s %.1f cm", END_NAME[k], 100 * S.end_err[k] / S.end[k]);
+    printf("\n  zero-gate episodes last %.2f s on average; first gate reached after %.2f s on average\n",
+        S.zero_n > 0 ? 0.01 * S.zero_len / S.zero_n : 0.0, S.first_gate_n > 0 ? 0.01 * S.first_gate_t / S.first_gate_n : 0.0);
+    if (S.err_n > 0)
+        printf("  EKF position error mean %.1f cm, episodes ever > 50 cm: %.1f%%\n",
+            100 * S.err_sum / S.err_n, 100 * S.eps_err50 / E);
+    printf("  gates-per-episode histogram:");
+    for (int g = 0; g < 40; g++) if (S.gates_hist[g] > 0) printf(" %d:%.0f", g, S.gates_hist[g]);
+    printf("\n");
+    return 0;
+}

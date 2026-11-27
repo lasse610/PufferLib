@@ -2,9 +2,11 @@
 # €0 Go/No-Go benchmark for onboard-FPV indoor gate racing (no external cameras).
 #   bash scripts/drone_fpv_matrix.sh F0_oracle | F1_fpv_angle | F2_fpv_acro | F3_fpv_acro_att
 set -euo pipefail
-. scripts/aalto_puffer_env.sh
-bash build.sh drone puffer_drone
-mkdir -p logs_fpv
+if [ -z "${FPV_PRINT_ARGS:-}" ]; then
+    . scripts/aalto_puffer_env.sh
+    bash build.sh drone puffer_drone
+    mkdir -p logs_fpv
+fi
 
 COMMON="--env.hover_frac=0 --env.race_frac=0 --env.room_frac=0 --env.fpv_race_frac=1 \
 --env.drone_profile=1 --env.ctbr_max_thrust=2.8 --env.dr=0.10 \
@@ -63,6 +65,7 @@ for name in "$@"; do
             exit 1
             ;;
     esac
+    if [ -n "${FPV_PRINT_ARGS:-}" ]; then echo "$args"; continue; fi
     echo "== $name: $args"
     # shellcheck disable=SC2086
     tag="$name${FPV_TAG:-}"
