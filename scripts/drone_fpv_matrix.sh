@@ -52,6 +52,12 @@ for name in "$@"; do
         F5_lr003)
             args="$COMMON --env.obs_mode=2 --env.fpv_cam_pitch=20.0 --env.fpv_corner_noise=0.015 --env.fpv_drop_prob=0.05 --env.fpv_cam_hz=60.0 --env.action_mode=1 --train.learning_rate=0.003"
             ;;
+        A_truth*)
+            # Ablation on the labeled-corner EKF: A_truth<mask> replaces parts of the
+            # estimate with truth in the observation (1 pos, 2 vel, 4 att, 8 rates).
+            mask="${name#A_truth}"
+            args="$COMMON --env.obs_mode=2 --env.fpv_cam_pitch=20.0 --env.fpv_corner_noise=0.015 --env.fpv_drop_prob=0.05 --env.fpv_cam_hz=60.0 --env.action_mode=1 --train.learning_rate=0.003 --env.fpv_obs_truth=$mask"
+            ;;
         *)
             echo "unknown config $name" >&2
             exit 1
@@ -59,7 +65,8 @@ for name in "$@"; do
     esac
     echo "== $name: $args"
     # shellcheck disable=SC2086
-    ./puffer_drone train $args > "logs_fpv/$name.log" 2>&1
-    ls -td checkpoints/drone/*/ | head -1 > "logs_fpv/$name.ckpt"
-    echo "   done, checkpoints in $(cat "logs_fpv/$name.ckpt")"
+    tag="$name${FPV_TAG:-}"
+    ./puffer_drone train $args > "logs_fpv/$tag.log" 2>&1
+    ls -td checkpoints/drone/*/ | head -1 > "logs_fpv/$tag.ckpt"
+    echo "   done, checkpoints in $(cat "logs_fpv/$tag.ckpt")"
 done

@@ -203,6 +203,7 @@ struct Env {
     float fpv_reflect_reject; // prob. the flipped color order of a reflection is recognized
     // Static clutter (mode 2): bright square-ish things fixed in the room for the whole track:
     // windows/screens on walls, lamps in the room, and adversarial gate-sized "fake gates".
+    int fpv_obs_truth;        // ABLATION: bitmask of estimate parts replaced by truth in obs
     int fpv_static_clutter;   // wall + interior objects per track
     int fpv_fake_gates;       // gate-sized bright squares per track (worst case)
     int fpv_n_clutter;
@@ -799,12 +800,28 @@ static void compute_ekf_observations(DroneEnv* env) {
         }
 
         // 4. Build 23-float observation strictly from EKF state + known 3D gate map.
+        // fpv_obs_truth (ablation only) swaps parts of the estimate for ground truth:
+        // 1 = position, 2 = velocity, 4 = attitude, 8 = body rates.
+        int tm = env->fpv_obs_truth;
         float R[9];
         float yaw_e = ekf_wrap_pi(e->rpy_cur[2] - e->x[6]);
-        ekf_rpy_to_R(e->rpy_cur[0], e->rpy_cur[1], yaw_e, R, NULL);
+        if (tm & 4) {
+            float tr, tp, ty;
+            ekf_quat_to_rpy(d->state.quat, &tr, &tp, &ty);
+            ekf_rpy_to_R(tr, tp, ty, R, NULL);
+        } else {
+            ekf_rpy_to_R(e->rpy_cur[0], e->rpy_cur[1], yaw_e, R, NULL);
+        }
+        float px = (tm & 1) ? d->state.pos.x : e->x[0];
+        float py = (tm & 1) ? d->state.pos.y : e->x[1];
+        float pz = (tm & 1) ? d->state.pos.z : e->x[2];
+        float om[3] = {e->omega_est[0], e->omega_est[1], e->omega_est[2]};
+        if (tm & 8) { om[0] = d->state.omega.x; om[1] = d->state.omega.y; om[2] = d->state.omega.z; }
 
         // R^T * v rotates world vector v into estimated body frame.
-        float vx = e->x[3], vy = e->x[4], vz = e->x[5];
+        float vx = (tm & 2) ? d->state.vel.x : e->x[3];
+        float vy = (tm & 2) ? d->state.vel.y : e->x[4];
+        float vz = (tm & 2) ? d->state.vel.z : e->x[5];
         float vb_x = R[0] * vx + R[3] * vy + R[6] * vz;
         float vb_y = R[1] * vx + R[4] * vy + R[7] * vz;
         float vb_z = R[2] * vx + R[5] * vy + R[8] * vz;
@@ -815,9 +832,9 @@ static void compute_ekf_observations(DroneEnv* env) {
             fpv_race_get_gates(env, i, &cur_gate, &next_gate);
         }
 
-        float dcx = cur_gate->pos.x - e->x[0];
-        float dcy = cur_gate->pos.y - e->x[1];
-        float dcz = cur_gate->pos.z - e->x[2];
+        float dcx = cur_gate->pos.x - px;
+        float dcy = cur_gate->pos.y - py;
+        float dcz = cur_gate->pos.z - pz;
         float tcb_x = R[0] * dcx + R[3] * dcy + R[6] * dcz;
         float tcb_y = R[1] * dcx + R[4] * dcy + R[7] * dcz;
         float tcb_z = R[2] * dcx + R[5] * dcy + R[8] * dcz;
@@ -827,9 +844,9 @@ static void compute_ekf_observations(DroneEnv* env) {
         float nb_y = R[1] * nx + R[4] * ny + R[7] * nz;
         float nb_z = R[2] * nx + R[5] * ny + R[8] * nz;
 
-        float dnx = next_gate->pos.x - e->x[0];
-        float dny = next_gate->pos.y - e->x[1];
-        float dnz = next_gate->pos.z - e->x[2];
+        float dnx = next_gate->pos.x - px;
+        float dny = next_gate->pos.y - py;
+        float dnz = next_gate->pos.z - pz;
         float tnb_x = R[0] * dnx + R[3] * dny + R[6] * dnz;
         float tnb_y = R[1] * dnx + R[4] * dny + R[7] * dnz;
         float tnb_z = R[2] * dnx + R[5] * dny + R[8] * dnz;
@@ -840,9 +857,9 @@ static void compute_ekf_observations(DroneEnv* env) {
         obs[0] = clampf(vb_x / vdenom, -2.0f, 2.0f);
         obs[1] = clampf(vb_y / vdenom, -2.0f, 2.0f);
         obs[2] = clampf(vb_z / vdenom, -2.0f, 2.0f);
-        obs[3] = clampf(e->omega_est[0] / wdenom, -2.0f, 2.0f);
-        obs[4] = clampf(e->omega_est[1] / wdenom, -2.0f, 2.0f);
-        obs[5] = clampf(e->omega_est[2] / wdenom, -2.0f, 2.0f);
+        obs[3] = clampf(om[0] / wdenom, -2.0f, 2.0f);
+        obs[4] = clampf(om[1] / wdenom, -2.0f, 2.0f);
+        obs[5] = clampf(om[2] / wdenom, -2.0f, 2.0f);
         obs[6] = -R[6];
         obs[7] = -R[7];
         obs[8] = -R[8];
@@ -1269,6 +1286,7 @@ void puf_init(Env* env, Dict* kwargs) {
     env->fpv_color_gates = (int)drone_kw(kwargs, "fpv_color_gates", 0.0f);
     env->fpv_max_oblique_deg = drone_kw(kwargs, "fpv_max_oblique_deg", 90.0f);
     env->fpv_static_clutter = (int)drone_kw(kwargs, "fpv_static_clutter", 0.0f);
+    env->fpv_obs_truth = (int)drone_kw(kwargs, "fpv_obs_truth", 0.0f);
     env->fpv_fake_gates = (int)drone_kw(kwargs, "fpv_fake_gates", 0.0f);
     env->fpv_color_err = drone_kw(kwargs, "fpv_color_err", 0.0f);
     env->fpv_reflect_reject = drone_kw(kwargs, "fpv_reflect_reject", 0.0f);
