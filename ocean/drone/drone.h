@@ -203,6 +203,7 @@ struct Env {
     float fpv_reflect_reject; // prob. the flipped color order of a reflection is recognized
     // Static clutter (mode 2): bright square-ish things fixed in the room for the whole track:
     // windows/screens on walls, lamps in the room, and adversarial gate-sized "fake gates".
+    int fpv_hover_calib;      // 1 = EKF starts with a hover-calibrated thrust scale
     int fpv_spawn_mode;       // 0 = legacy spawn, 1 = safe (no wall-clamped oblique starts)
     int fpv_obs_truth;        // ABLATION: bitmask of estimate parts replaced by truth in obs
     int fpv_static_clutter;   // wall + interior objects per track
@@ -349,7 +350,14 @@ void reset_agent(DroneEnv* env, int idx) {
         env->fpv_last_frame[idx] = -1;
         memset(&env->fpv_cam_obs[(size_t)idx * 14], 0, 14 * sizeof(float));
         if (env->obs_mode == 2) {
-            ekf_reset(&env->ekf[idx], &agent->state, &env->rng);
+            // fpv_hover_calib: the race starts after a takeoff hover, during which the hover
+            // throttle reveals the thrust scale to ~2% (emulated from the true airframe).
+            float thr_prior = -1.0f;
+            if (env->fpv_hover_calib) {
+                float s_true = (agent->params.k_thrust / env->profile.k_thrust) * (env->profile.mass / agent->params.mass);
+                thr_prior = s_true * (1.0f + 0.02f * rndn(&env->rng));
+            }
+            ekf_reset(&env->ekf[idx], &agent->state, &env->rng, thr_prior);
         }
     }
 }
@@ -775,9 +783,32 @@ static void compute_ekf_observations(DroneEnv* env) {
             int head = env->hist_head[i];
             int asrc = (head - act_lat_nom + DRONE_HIST) % DRONE_HIST;
             const float* cmd_nom = &env->act_hist[((size_t)i * DRONE_HIST + (size_t)asrc) * 4];
+#ifndef EKF_ACT_MODEL
+#define EKF_ACT_MODEL 1
+#endif
+            float cmd_model[4];
+            if (EKF_ACT_MODEL) {
+                // What the flight controller most likely applies now: the commands we sent,
+                // averaged over the possible radio latency, then the expected FC setpoint
+                // smoothing (tau ~ U(0, cmd_lag_max) -> mean cmd_lag_max / 2), reset at spawn.
+                float avg[4] = {0, 0, 0, 0};
+                int nl = 0;
+                for (int L = env->act_latency_min; L <= env->act_latency_max; L++, nl++) {
+                    int src = (head - L + DRONE_HIST) % DRONE_HIST;
+                    const float* c = &env->act_hist[((size_t)i * DRONE_HIST + (size_t)src) * 4];
+                    for (int k = 0; k < 4; k++) avg[k] += c[k];
+                }
+                float tau = 0.5f * env->cmd_lag_max;
+                float al = tau > 1e-4f ? 1.0f - expf(-ACTION_DT / tau) : 1.0f;
+                for (int k = 0; k < 4; k++) {
+                    e->cmd_model[k] += al * (avg[k] / (float)(nl > 0 ? nl : 1) - e->cmd_model[k]);
+                    cmd_model[k] = e->cmd_model[k];
+                }
+                cmd_nom = cmd_model;
+            }
             ekf_predict(e, &env->profile, env->ctbr.max_thrust_ratio, env->action_mode,
                 env->ctbr.max_rate, angle_lim_rad, env->angle_kp, cmd_nom,
-                &d->state, d->episode_length, &env->rng);
+                &d->state, d->episode_length, &env->rng, &env->ctbr);
 
             // 3. Delayed direct-reprojection update from camera frame captured obs_latency ago.
             if (gates != NULL && num_gates > 0) {
@@ -1289,6 +1320,7 @@ void puf_init(Env* env, Dict* kwargs) {
     env->fpv_static_clutter = (int)drone_kw(kwargs, "fpv_static_clutter", 0.0f);
     env->fpv_obs_truth = (int)drone_kw(kwargs, "fpv_obs_truth", 0.0f);
     env->fpv_spawn_mode = (int)drone_kw(kwargs, "fpv_spawn_mode", 0.0f);
+    env->fpv_hover_calib = (int)drone_kw(kwargs, "fpv_hover_calib", 0.0f);
     env->fpv_fake_gates = (int)drone_kw(kwargs, "fpv_fake_gates", 0.0f);
     env->fpv_color_err = drone_kw(kwargs, "fpv_color_err", 0.0f);
     env->fpv_reflect_reject = drone_kw(kwargs, "fpv_reflect_reject", 0.0f);

@@ -40,6 +40,8 @@ typedef struct {
     double first_crash;                // crashes before the first gate
     double err_t[8], err_tn[8];        // EKF error by time since spawn (0-10-20-40-80-160-320-640+ ticks)
     double ang_t[8];                   // EKF attitude (roll/pitch) error by time since spawn, deg
+    double tk_app[41], tk_mod[41], tk_shrpm[41], tk_fratio[41], fr_bin[6], fr_bin_n[6], fr_abs, fr_n, tk_dz[41], tk_fused[41], tk_pz[41], tk_pv[41], tk_n[41], tk_dvz[41], tk_vz[41], tk_cmd0[41], tk_thr[41], tk_strue[41], tk_az[41], tk_rpm[41];
+    double zerr_t[8], hxy_t[8], verr_t[8], vz_t[8], thr_t[8], yaw_t[8]; // more per-time-bin detail
     // Snapshot when the EKF error first crosses 50 cm in an episode
     double x_roll, x_pitch, x_rollbig, x_pitchbig, h_rollbig, h_pitchbig, x_n, x_blind, x_blind15, x_speed, x_omega, x_tilt, x_verr, x_gatedist, x_len, x_thr;
     double h_n, h_blind, h_speed, h_omega, h_tilt, h_verr;  // healthy reference (err < 15 cm)
@@ -181,6 +183,36 @@ int main(int argc, char** argv) {
                         ekf_quat_to_rpy(d->state.quat, &tr, &tp, &ty);
                         float da = sqrtf((e->rpy_cur[0] - tr) * (e->rpy_cur[0] - tr) + (e->rpy_cur[1] - tp) * (e->rpy_cur[1] - tp));
                         S.err_t[b] += err; S.ang_t[b] += da * 57.2958f; S.err_tn[b] += 1.0;
+                        Vec3 dp3 = sub3((Vec3){e->x[0], e->x[1], e->x[2]}, d->state.pos);
+                        S.zerr_t[b] += fabsf(dp3.z);
+                        S.hxy_t[b] += sqrtf(dp3.x * dp3.x + dp3.y * dp3.y);
+                        S.verr_t[b] += norm3(sub3((Vec3){e->x[3], e->x[4], e->x[5]}, d->state.vel));
+                        S.vz_t[b] += fabsf(e->x[5] - d->state.vel.z);
+                        float s_true = (d->params.k_thrust / env.profile.k_thrust) * (env.profile.mass / d->params.mass);
+                        S.thr_t[b] += fabsf(e->x[7] - s_true);
+                        float ftrue = 0.0f;
+                        for (int m = 0; m < 4; m++) ftrue += d->params.k_thrust * d->state.rpms[m] * d->state.rpms[m];
+                        ftrue /= d->params.mass;
+                        float fr = e->sh_fnom * e->x[7] / fmaxf(ftrue, 0.1f); // predicted / true (incl. learned scale)
+                        float fr_raw = e->sh_fnom / fmaxf(ftrue, 0.1f);
+                        { int fb = (int)((act[i * NUM_ATNS] + 1.0f) * 2.5f); fb = fb < 0 ? 0 : (fb > 4 ? 4 : fb);
+                          if (d->episode_length > 100) { S.fr_bin[fb] += fr_raw; S.fr_bin_n[fb] += 1; S.fr_abs += fabsf(fr - 1.0f); S.fr_n += 1; } }
+                        int tk = d->episode_length;
+                        if (tk <= 40) {
+                            S.tk_fratio[tk] += fr_raw;
+                            S.tk_app[tk] += env.act_cmd[4 * i + 0];
+                            S.tk_mod[tk] += e->cmd_model[0];
+                            S.tk_shrpm[tk] += 0.25f * (e->sh_rpm[0] + e->sh_rpm[1] + e->sh_rpm[2] + e->sh_rpm[3]);
+                        }
+                        if (tk <= 40) {
+                            S.tk_n[tk] += 1; S.tk_dvz[tk] += e->x[5] - d->state.vel.z; S.tk_vz[tk] += d->state.vel.z;
+                            S.tk_dz[tk] += e->x[2] - d->state.pos.z; S.tk_fused[tk] += e->blind_steps == 0;
+                            S.tk_pz[tk] += sqrtf(e->P[2][2]); S.tk_pv[tk] += sqrtf(e->P[5][5]);
+                            S.tk_cmd0[tk] += act[i * NUM_ATNS + 0]; S.tk_thr[tk] += e->x[7]; S.tk_strue[tk] += s_true;
+                            S.tk_az[tk] += (d->state.vel.z - pvel[i].z) / ACTION_DT;
+                            float rpm = 0; for (int m = 0; m < 4; m++) rpm += d->state.rpms[m]; S.tk_rpm[tk] += rpm / 4.0f;
+                        }
+                        S.yaw_t[b] += fabsf(ekf_wrap_pi(ekf_wrap_pi(e->rpy_cur[2] - e->x[6]) - ty)) * 57.2958f;
                     }
                     eprev[i] = err;
                 }
@@ -209,7 +241,11 @@ int main(int argc, char** argv) {
             100 * S.err_sum / S.err_n, 100 * S.eps_err50 / E);
     printf("  EKF error by time since spawn [ticks: pos cm / roll-pitch deg]:");
     { const char* lab[8] = {"0-9", "10-19", "20-39", "40-79", "80-159", "160-319", "320-639", "640+"};
-      for (int b = 0; b < 8; b++) if (S.err_tn[b] > 0) printf("  %s: %.1f/%.1f", lab[b], 100 * S.err_t[b] / S.err_tn[b], S.ang_t[b] / S.err_tn[b]); }
+      for (int b = 0; b < 8; b++) if (S.err_tn[b] > 0) printf("  %s: %.1f/%.1f", lab[b], 100 * S.err_t[b] / S.err_tn[b], S.ang_t[b] / S.err_tn[b]);
+      printf("\n  start-up detail per bin [z cm | xy cm | |v| err m/s | vz err m/s | thrust-scale err | yaw err deg]:\n");
+      for (int b = 0; b < 8; b++) if (S.err_tn[b] > 0) { double n = S.err_tn[b];
+          printf("    %-7s z %5.1f  xy %5.1f  v %.2f  vz %.2f  thr %.3f  yaw %.1f\n", lab[b], 100 * S.zerr_t[b] / n,
+              100 * S.hxy_t[b] / n, S.verr_t[b] / n, S.vz_t[b] / n, S.thr_t[b] / n, S.yaw_t[b] / n); } }
     printf("\n");
     if (S.x_n > 0 && S.h_n > 0)
         printf("  at first >50 cm (n=%.0f) vs healthy: blind %.1f vs %.1f ticks (blind>150ms %.0f%%), speed %.2f vs %.2f m/s,\n"
@@ -221,7 +257,14 @@ int main(int argc, char** argv) {
         printf("  at first >50 cm: |roll| %.0f deg, |pitch| %.0f deg; roll beyond EKF clamp (83 deg) %.0f%% (healthy %.1f%%), pitch > 80 deg %.0f%% (healthy %.1f%%)\n",
             S.x_roll / S.x_n, S.x_pitch / S.x_n, 100 * S.x_rollbig / S.x_n, 100 * S.h_rollbig / fmax(S.h_n, 1),
             100 * S.x_pitchbig / S.x_n, 100 * S.h_pitchbig / fmax(S.h_n, 1));
-    printf("  gates-per-episode histogram:");
+    printf("  first ticks [tick: mean(vz_est - vz_true) | true vz | true az | thrust cmd | est thrust scale | true scale | mean rpm]\n");
+    for (int k = 2; k <= 40; k += (k < 30 ? 1 : 5)) if (S.tk_n[k] > 0) { double n = S.tk_n[k];
+        printf("    %2d: applied %+.2f model %+.2f  rpm true %5.0f shadow %5.0f  f_pred/f_true %.3f  dvz %+.3f  dz %+.3f  fused %3.0f%%  sigma_z %.3f sigma_vz %.3f  cmd0 %+.2f  thr %.3f  true %.3f\n", k,
+            S.tk_app[k] / n, S.tk_mod[k] / n, S.tk_rpm[k] / n, S.tk_shrpm[k] / n, S.tk_fratio[k] / n, S.tk_dvz[k] / n, S.tk_dz[k] / n, 100 * S.tk_fused[k] / n, S.tk_pz[k] / n, S.tk_pv[k] / n,
+            S.tk_cmd0[k] / n, S.tk_thr[k] / n, S.tk_strue[k] / n); }
+    printf("  thrust model (after 1 s): mean |f_pred*scale/f_true - 1| = %.3f; raw f_pred/f_true by throttle cmd bin [-1..1]:", S.fr_abs / fmax(S.fr_n, 1));
+    for (int b = 0; b < 5; b++) if (S.fr_bin_n[b] > 0) printf(" %.3f(n=%.0f)", S.fr_bin[b] / S.fr_bin_n[b], S.fr_bin_n[b]);
+    printf("\n  gates-per-episode histogram:");
     for (int g = 0; g < 40; g++) if (S.gates_hist[g] > 0) printf(" %d:%.0f", g, S.gates_hist[g]);
     printf("\n");
     return 0;

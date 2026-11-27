@@ -23,6 +23,12 @@
 #ifndef EKF_QUAD_R_STD
 #define EKF_QUAD_R_STD 0.055f // quad-mode measurement std (normalized image units)
 #endif
+#ifndef EKF_THR_SIGMA0
+#define EKF_THR_SIGMA0 0.06f // initial thrust-scale std (airframe thrust/mass spread ~ +-6%)
+#endif
+#ifndef EKF_Q_THR
+#define EKF_Q_THR 0.001f  // per-step thrust-scale random walk (battery sag is slow)
+#endif
 #ifndef EKF_Q_VEL
 #define EKF_Q_VEL 0.09f   // per-step velocity process noise std (m/s)
 #endif
@@ -100,6 +106,12 @@ typedef struct {
     int blind_steps;
     int relocs;               // number of re-localizations (diagnostics)
     int lockout_frames;       // consecutive frames whose solid outlines all failed to fit
+    // Shadow actuator: nominal rate controller + mixer + first-order motor lag, driven by the
+    // commands we sent, so predicted thrust includes ESC idle, airmode desaturation and lag.
+    float sh_rpm[4];
+    float sh_ix, sh_iy, sh_iz, sh_pwx, sh_pwy, sh_pwz;
+    float sh_fnom;           // last predicted specific thrust (diagnostics)
+    float cmd_model[4];      // expected applied command (latency-averaged, FC-smoothed); 0 at spawn
     float cand_dx[16][3];     // per-gate pending (unconfirmed) large correction
     int cand_cnt[16], cand_age[16];
     EkfFrameDiag diag;
@@ -143,7 +155,7 @@ static inline float ekf_wrap_pi(float a) {
     return a;
 }
 
-static inline void ekf_reset(FpvEkf* e, const State* true_state, unsigned int* rng) {
+static inline void ekf_reset(FpvEkf* e, const State* true_state, unsigned int* rng, float thr_prior) {
     memset(e, 0, sizeof(FpvEkf));
     float r, p, y;
     ekf_quat_to_rpy(true_state->quat, &r, &p, &y);
@@ -156,18 +168,20 @@ static inline void ekf_reset(FpvEkf* e, const State* true_state, unsigned int* r
     e->x[4] = true_state->vel.y + 0.10f * rndn(rng);
     e->x[5] = true_state->vel.z + 0.10f * rndn(rng);
     e->x[6] = 0.07f * rndn(rng); // initial yaw bias error (~4 deg)
-    e->x[7] = 1.0f;              // nominal thrust scale (unknown battery sag)
+    e->x[7] = thr_prior > 0.0f ? thr_prior : 1.0f; // hover-calibrated thrust scale, or nominal
 
     float diag[EKF_DIM] = {
         0.08f * 0.08f, 0.08f * 0.08f, 0.08f * 0.08f,
         0.35f * 0.35f, 0.35f * 0.35f, 0.35f * 0.35f,
-        0.12f * 0.12f, 0.18f * 0.18f,
+        0.12f * 0.12f, EKF_THR_SIGMA0 * EKF_THR_SIGMA0,
     };
+    if (thr_prior > 0.0f) diag[7] = 0.02f * 0.02f;
     for (int i = 0; i < EKF_DIM; i++) e->P[i][i] = diag[i];
 
     e->rpy_cur[0] = r;
     e->rpy_cur[1] = p;
     e->rpy_cur[2] = y;
+    for (int m = 0; m < 4; m++) e->sh_rpm[m] = -1.0f; // initialized to hover on first predict
     e->crsf_phase = (int)(rand_r(rng) % 4u);
     e->yaw_drift_rate = rndf(-0.045f, 0.045f, rng); // +-2.6 deg/s gyro yaw drift
     e->yaw_drift_acc = 0.0f;
@@ -182,9 +196,13 @@ static inline void ekf_reset(FpvEkf* e, const State* true_state, unsigned int* r
 }
 
 // Predict 1 step (ACTION_DT = 10 ms) using nominal physics + 25 Hz delayed CRSF attitude.
+#ifndef EKF_SHADOW_THRUST
+#define EKF_SHADOW_THRUST 1
+#endif
 static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_max_thrust,
         int action_mode, float max_rate, float angle_limit_rad, float angle_kp,
-        const float cmd[4], const State* true_state, int step_idx, unsigned int* rng) {
+        const float cmd[4], const State* true_state, int step_idx, unsigned int* rng,
+        const CtbrConfig* ccfg_nom) {
     const float dt = ACTION_DT;
 
     // 1. Sample 25 Hz CRSF ATTITUDE telemetry into delayed ring (20 ms delay = 2 ticks).
@@ -263,6 +281,29 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
     float thrust = cmd[0] >= 0.0f ? t_hover + cmd[0] * (t_max - t_hover)
                                   : t_hover * (1.0f + cmd[0]);
     float f_nom = thrust / prof->mass; // m/s^2 specific thrust along body +z
+    if (EKF_SHADOW_THRUST && ccfg_nom != NULL && action_mode != 0) {
+        if (e->sh_rpm[0] < 0.0f) {
+            float hover = sqrtf(prof->mass * BASE_GRAVITY / (4.0f * ccfg_nom->k_thrust));
+            for (int m = 0; m < 4; m++) e->sh_rpm[m] = hover;
+            e->sh_ix = e->sh_iy = e->sh_iz = 0.0f;
+            e->sh_pwx = e->omega_est[0]; e->sh_pwy = e->omega_est[1]; e->sh_pwz = e->omega_est[2];
+        }
+        float a[4] = {cmd[0], wx_cmd / max_rate, wy_cmd / max_rate, wz_cmd / max_rate};
+        float tsum = 0.0f;
+        float inv_tau = 1.0f / fmaxf(prof->k_mot, 1e-4f);
+        for (int sub = 0; sub < ACTION_SUBSTEPS; sub++) {
+            float tgt[4];
+            ctbr_motor_rpms(ccfg_nom, a, e->omega_est[0], e->omega_est[1], e->omega_est[2],
+                &e->sh_ix, &e->sh_iy, &e->sh_iz, &e->sh_pwx, &e->sh_pwy, &e->sh_pwz, tgt);
+            float th = 0.0f;
+            for (int m = 0; m < 4; m++) {
+                e->sh_rpm[m] += (tgt[m] - e->sh_rpm[m]) * fminf(1.0f, DT * inv_tau);
+                th += ccfg_nom->k_thrust * e->sh_rpm[m] * e->sh_rpm[m];
+            }
+            tsum += th;
+        }
+        f_nom = (tsum / (float)ACTION_SUBSTEPS) / prof->mass;
+    }
 
     float R[9];
     float yaw_e = ekf_wrap_pi(e->rpy_cur[2] - e->x[6]);
@@ -270,6 +311,7 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
     float zx = R[2], zy = R[5], zz = R[8];
     float drag_k = prof->b_drag / prof->mass;
 
+    e->sh_fnom = f_nom;
     float ax = zx * f_nom * e->x[7] - drag_k * e->x[3];
     float ay = zy * f_nom * e->x[7] - drag_k * e->x[4];
     float az = zz * f_nom * e->x[7] - BASE_GRAVITY - drag_k * e->x[5];
@@ -297,7 +339,7 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
     const float q_diag[EKF_DIM] = {
         0.002f * 0.002f, 0.002f * 0.002f, 0.002f * 0.002f,
         EKF_Q_VEL * EKF_Q_VEL, EKF_Q_VEL * EKF_Q_VEL, EKF_Q_VEL * EKF_Q_VEL,
-        0.0025f * 0.0025f, 0.004f * 0.004f,
+        0.0025f * 0.0025f, EKF_Q_THR * EKF_Q_THR,
     };
     for (int i = 0; i < EKF_DIM; i++) {
         e->P[i][0] = FP[i][0] + dt * FP[i][3];
@@ -312,6 +354,10 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
         if (e->P[i][i] > 4.0f) e->P[i][i] = 4.0f;
     }
 
+#ifdef EKF_THR_FREEZE
+    for (int i = 0; i < EKF_DIM; i++) { e->P[7][i] = 0.0f; e->P[i][7] = 0.0f; }
+    e->P[7][7] = 1e-8f;
+#endif
     memcpy(e->x_hist[head], e->x, sizeof(e->x));
     memcpy(e->rpy_hist[head], e->rpy_cur, sizeof(e->rpy_cur));
 }
