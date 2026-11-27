@@ -834,18 +834,28 @@ static void compute_ekf_observations(DroneEnv* env) {
                 &d->state, d->episode_length, &env->rng, &env->ctbr);
 
             // 3. Delayed direct-reprojection update from camera frame captured obs_latency ago.
+            // The EKF works with its refined map: measured gates + estimated offsets.
+            Target gref[EKF_MAX_GATES];
+            if (gates_map != NULL) {
+                for (int g = 0; g < num_gates && g < EKF_MAX_GATES; g++) {
+                    gref[g] = gates_map[g];
+                    gref[g].pos.x += e->x[EKF_GATE0 + 3 * g + 0];
+                    gref[g].pos.y += e->x[EKF_GATE0 + 3 * g + 1];
+                    gref[g].pos.z += e->x[EKF_GATE0 + 3 * g + 2];
+                }
+            }
             if (gates != NULL && num_gates > 0) {
                 if (env->fpv_det_mode == 3)
-                    ekf_update_cam_ransac(e, gates_map, num_gates, cam_pitch_nom_rad,
+                    ekf_update_cam_ransac(e, gref, num_gates < EKF_MAX_GATES ? num_gates : EKF_MAX_GATES, cam_pitch_nom_rad,
                         env->obs_latency[i], obs_lat_nom, &env->assoc_stats);
                 else if (env->fpv_det_mode == 2)
-                    ekf_update_cam_quads(e, gates_map, num_gates, cam_pitch_nom_rad,
+                    ekf_update_cam_quads(e, gref, num_gates < EKF_MAX_GATES ? num_gates : EKF_MAX_GATES, cam_pitch_nom_rad,
                         env->obs_latency[i], obs_lat_nom, &env->assoc_stats);
                 else if (env->fpv_det_mode == 1)
-                    ekf_update_cam_unlabeled(e, gates_map, num_gates, cam_pitch_nom_rad,
+                    ekf_update_cam_unlabeled(e, gref, num_gates < EKF_MAX_GATES ? num_gates : EKF_MAX_GATES, cam_pitch_nom_rad,
                         env->obs_latency[i], obs_lat_nom, &env->assoc_stats);
                 else
-                    ekf_update_cam(e, gates_map, num_gates, cam_pitch_nom_rad,
+                    ekf_update_cam(e, gref, num_gates < EKF_MAX_GATES ? num_gates : EKF_MAX_GATES, cam_pitch_nom_rad,
                         env->obs_latency[i], obs_lat_nom);
             }
             e->ring_head = (e->ring_head + 1) % DRONE_HIST;
@@ -884,8 +894,15 @@ static void compute_ekf_observations(DroneEnv* env) {
 
         const Target* cur_gate = d->target;
         const Target* next_gate = d->target;
+        Target cur_ref, next_ref;
         if (env->task == TASK_FPV_RACE) {
             fpv_race_get_map_gates(env, i, &cur_gate, &next_gate);
+            const FpvRaceState* fsr = (const FpvRaceState*)env->task_state;
+            int gc = fsr->gate_idx[i], gn = (gc + 1) % ((const FpvRaceConfig*)env->task_config)->num_gates;
+            cur_ref = *cur_gate; next_ref = *next_gate;
+            if (gc < EKF_MAX_GATES) { cur_ref.pos.x += e->x[EKF_GATE0 + 3 * gc]; cur_ref.pos.y += e->x[EKF_GATE0 + 3 * gc + 1]; cur_ref.pos.z += e->x[EKF_GATE0 + 3 * gc + 2]; }
+            if (gn < EKF_MAX_GATES) { next_ref.pos.x += e->x[EKF_GATE0 + 3 * gn]; next_ref.pos.y += e->x[EKF_GATE0 + 3 * gn + 1]; next_ref.pos.z += e->x[EKF_GATE0 + 3 * gn + 2]; }
+            cur_gate = &cur_ref; next_gate = &next_ref;
         }
 
         float dcx = cur_gate->pos.x - px;

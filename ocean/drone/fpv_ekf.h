@@ -15,7 +15,14 @@
 #include <string.h>
 #include "dronelib.h"
 
-#define EKF_DIM 11 // pos3, vel3, yaw_bias, thrust_scale, camera mount yaw/pitch/roll offsets
+#define EKF_MAX_GATES 8
+#define EKF_GATE0 11 // first gate-offset state: gate g offset at EKF_GATE0 + 3 g (x, y, z)
+#define EKF_DIM (EKF_GATE0 + 3 * EKF_MAX_GATES) // pos3, vel3, yaw_bias, thrust_scale,
+        // camera mount yaw/pitch/roll, then per-gate map position offsets (EKF-SLAM)
+#ifndef EKF_MAP_REFINE
+#define EKF_MAP_REFINE 1 // estimate gate map position offsets online
+#endif
+#define EKF_MAP_SIGMA0 0.03f // m, prior std of the measured gate map (per axis)
 #ifndef EKF_MOUNT_CAL
 #define EKF_MOUNT_CAL 1 // estimate the camera mount offsets (states 8-10) online
 #endif
@@ -179,7 +186,7 @@ static inline void ekf_reset(FpvEkf* e, const State* true_state, unsigned int* r
     e->x[5] = true_state->vel.z + 0.10f * rndn(rng);
     e->x[6] = 0.07f * rndn(rng); // initial yaw bias error (~4 deg)
     e->x[7] = thr_prior > 0.0f ? thr_prior : 1.0f; // hover-calibrated thrust scale, or nominal
-    e->x[8] = e->x[9] = e->x[10] = 0.0f;          // camera mount offsets: nominal mounting
+    for (int i = 8; i < EKF_DIM; i++) e->x[i] = 0.0f; // mount offsets + gate map offsets
 
     float ms2 = EKF_MOUNT_CAL ? EKF_MOUNT_SIGMA0 * EKF_MOUNT_SIGMA0 : 1e-12f;
     float diag[EKF_DIM] = {
@@ -188,6 +195,8 @@ static inline void ekf_reset(FpvEkf* e, const State* true_state, unsigned int* r
         0.12f * 0.12f, EKF_THR_SIGMA0 * EKF_THR_SIGMA0,
         ms2, ms2, ms2,
     };
+    for (int i = EKF_GATE0; i < EKF_DIM; i++)
+        diag[i] = EKF_MAP_REFINE ? EKF_MAP_SIGMA0 * EKF_MAP_SIGMA0 : 1e-12f;
     if (thr_prior > 0.0f) diag[7] = 0.02f * 0.02f;
     for (int i = 0; i < EKF_DIM; i++) e->P[i][i] = diag[i];
 
@@ -373,9 +382,7 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
         FP[5][j] = e->P[5][j] + fz * e->P[7][j];
         FP[6][j] = e->P[6][j];
         FP[7][j] = e->P[7][j];
-        FP[8][j] = e->P[8][j];
-        FP[9][j] = e->P[9][j];
-        FP[10][j] = e->P[10][j];
+        for (int k = 8; k < EKF_DIM; k++) FP[k][j] = e->P[k][j];
     }
     const float q_diag[EKF_DIM] = {
         0.002f * 0.002f, 0.002f * 0.002f, 0.002f * 0.002f,
@@ -394,9 +401,7 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
         e->P[i][5] = FP[i][5] + fz * FP[i][7];
         e->P[i][6] = FP[i][6];
         e->P[i][7] = FP[i][7];
-        e->P[i][8] = FP[i][8];
-        e->P[i][9] = FP[i][9];
-        e->P[i][10] = FP[i][10];
+        for (int k = 8; k < EKF_DIM; k++) e->P[i][k] = FP[i][k];
         e->P[i][i] += q_diag[i];
         if (e->P[i][i] > 4.0f) e->P[i][i] = 4.0f;
     }
@@ -417,10 +422,11 @@ static inline void ekf_apply_dx(FpvEkf* e, float dx_tot[EKF_DIM]) {
     dx_tot[6] = clampf(dx_tot[6], -0.25f, 0.25f);
     dx_tot[7] = clampf(dx_tot[7], -0.15f, 0.15f);
     for (int i = 8; i < 11; i++) dx_tot[i] = clampf(dx_tot[i], -0.01f, 0.01f);
+    for (int i = EKF_GATE0; i < EKF_DIM; i++) dx_tot[i] = clampf(dx_tot[i], -0.03f, 0.03f);
 
     for (int i = 0; i < EKF_DIM; i++) {
         e->x[i] += dx_tot[i];
-        if (e->P[i][i] < 1e-5f && (i < 8 || EKF_MOUNT_CAL)) e->P[i][i] = 1e-5f;
+        if (e->P[i][i] < 1e-5f && (i < 8 || (i < EKF_GATE0 && EKF_MOUNT_CAL) || (i >= EKF_GATE0 && EKF_MAP_REFINE))) e->P[i][i] = 1e-5f;
         if (e->P[i][i] > 4.0f) e->P[i][i] = 4.0f;
         for (int j = i + 1; j < EKF_DIM; j++) {
             float sym = 0.5f * (e->P[i][j] + e->P[j][i]);
@@ -433,6 +439,7 @@ static inline void ekf_apply_dx(FpvEkf* e, float dx_tot[EKF_DIM]) {
     e->x[6] = ekf_wrap_pi(e->x[6]);
     e->x[7] = clampf(e->x[7], 0.65f, 1.45f);
     for (int i = 8; i < 11; i++) e->x[i] = clampf(e->x[i], -0.12f, 0.12f);
+    for (int i = EKF_GATE0; i < EKF_DIM; i++) e->x[i] = clampf(e->x[i], -0.25f, 0.25f);
     // Fixed-lag history shift so subsequent delayed updates don't double-count!
     for (int h = 0; h < DRONE_HIST; h++) {
         e->x_hist[h][0] += dx_tot[0];
@@ -557,6 +564,14 @@ static inline int ekf_corner_model(float px, float py, float pz, float yb,
     return 1;
 }
 
+// Gate map offset Jacobian: moving gate g by +d moves every corner by +d, which for the
+// camera is the same as moving the camera by -d.
+static inline void ekf_add_gate_jac(float h[2][EKF_DIM], int g) {
+    if (!EKF_MAP_REFINE || g < 0 || g >= EKF_MAX_GATES) return;
+    for (int r = 0; r < 2; r++)
+        for (int k = 0; k < 3; k++) h[r][EKF_GATE0 + 3 * g + k] = -h[r][k];
+}
+
 // Dense scalar Kalman helpers (all states).
 static inline void ekf_Ph(float P[EKF_DIM][EKF_DIM], const float h[EKF_DIM], float Ph[EKF_DIM]) {
     for (int i = 0; i < EKF_DIM; i++) {
@@ -614,6 +629,7 @@ static inline void ekf_update_cam(FpvEkf* e, const Target* gates, int num_gates,
             if (!ekf_corner_model(xh[0] + dx_tot[0], xh[1] + dx_tot[1], xh[2] + dx_tot[2],
                     xh[6] + dx_tot[6], r_old, p_old_a, yaw_raw_old, sp, cp, corners[k],
                     &up_p, &vp_p, h_rows)) continue;
+            ekf_add_gate_jac(h_rows, gid);
             float ru = um - up_p;
             float rv = vm - vp_p;
             float gate_lim = e->blind_steps > 15 ? 1.5f : 0.65f;
@@ -756,6 +772,7 @@ static inline void ekf_update_cam_unlabeled(FpvEkf* e, const Target* gates, int 
         float u, v, h[2][EKF_DIM];
         if (!ekf_corner_model(xh[0] + dx_tot[0], xh[1] + dx_tot[1], xh[2] + dx_tot[2],
                 xh[6] + dx_tot[6], r_old, p_old, yaw_raw_old, sp, cp, cw[c], &u, &v, h)) continue;
+        ekf_add_gate_jac(h, cid[c] / 4);
         float res_v[2] = {cf->pts[p][0] - u, cf->pts[p][1] - v};
         int fused = 0;
         for (int r = 0; r < 2; r++) {
@@ -985,7 +1002,7 @@ static inline int ekf_try_relocalize(FpvEkf* e, const Target* gates, int num_gat
 // correction an outline would cause on its own. Returns 1 if any corner axis was fused.
 static inline int ekf_fuse_quad(float P[EKF_DIM][EKF_DIM], float dx_tot[EKF_DIM], const float* xh,
         float r_old, float p_old, float yaw_raw_old, float sp, float cp, const float quad[8],
-        const int qvalid[4], int shift, const Vec3 pwg[4], float R_var, float scalar_gate) {
+        const int qvalid[4], int shift, const Vec3 pwg[4], float R_var, float scalar_gate, int gid) {
     int fused_any = 0;
     for (int k = 0; k < 4; k++) {
         if (!qvalid[k]) continue;
@@ -993,6 +1010,7 @@ static inline int ekf_fuse_quad(float P[EKF_DIM][EKF_DIM], float dx_tot[EKF_DIM]
         float u, v, h[2][EKF_DIM];
         if (!ekf_corner_model(xh[0] + dx_tot[0], xh[1] + dx_tot[1], xh[2] + dx_tot[2],
                 xh[6] + dx_tot[6], r_old, p_old, yaw_raw_old, sp, cp, pwg[j], &u, &v, h)) continue;
+        ekf_add_gate_jac(h, gid);
         float res_v[2] = {quad[2 * k] - u, quad[2 * k + 1] - v};
         for (int r = 0; r < 2; r++) {
             float Ph[EKF_DIM];
@@ -1186,7 +1204,7 @@ static inline void ekf_update_cam_quads(FpvEkf* e, const Target* gates, int num_
             float Pl[EKF_DIM][EKF_DIM], dxl[EKF_DIM] = {0};
             memcpy(Pl, e->P, sizeof(Pl));
             qfz[i] = ekf_fuse_quad(Pl, dxl, xh, r_old, p_old, yaw_raw_old, sp, cp, cf->quad[q],
-                cf->qvalid[q], m_shift[q], pw[g], R_var, scalar_gate);
+                cf->qvalid[q], m_shift[q], pw[g], R_var, scalar_gate, g < num_gates ? g : -1);
             for (int c = 0; c < 3; c++) qdx[i][c] = dxl[c];
         }
         for (int g = 0; g < 16; g++) if (++e->cand_age[g] > EKF_CAND_MAXAGE) e->cand_cnt[g] = 0;
@@ -1219,7 +1237,7 @@ static inline void ekf_update_cam_quads(FpvEkf* e, const Target* gates, int num_
         int q = sel[i], g = m_gate[q];
         if (!accept[i]) { qout[q] = EKF_Q_UNCONFIRMED; continue; }
         int fused_any = ekf_fuse_quad(e->P, dx_tot, xh, r_old, p_old, yaw_raw_old, sp, cp,
-            cf->quad[q], cf->qvalid[q], m_shift[q], pw[g], R_var, scalar_gate);
+            cf->quad[q], cf->qvalid[q], m_shift[q], pw[g], R_var, scalar_gate, g < num_gates ? g : -1);
         if (!fused_any) { qout[q] = EKF_Q_SCALAR; continue; }
         used++;
         if (cf->quad_truth[q] == g) qout[q] = EKF_Q_FUSED_OK;
@@ -1539,7 +1557,7 @@ static inline void ekf_update_cam_ransac(FpvEkf* e, const Target* gates, int num
             float Pl[EKF_DIM][EKF_DIM];
             memcpy(Pl, e->P, sizeof(Pl));
             if (!ekf_fuse_quad(Pl, hdx[h], xh, r_old, p_old, yaw_raw_old, sp, cp, cf->quad[hq[h]],
-                    cf->qvalid[hq[h]], hsh[h], po0[hgate[h]].w, R_var, 1e9f)) { hsup[h] = -1; hng[h] = 0; continue; }
+                    cf->qvalid[hq[h]], hsh[h], po0[hgate[h]].w, R_var, 1e9f, hgate[h])) { hsup[h] = -1; hng[h] = 0; continue; }
         }
         EkfPredOutline po[MG];
         ekf_predict_outlines(gates, ng, xh[0] + hdx[h][0], xh[1] + hdx[h][1], xh[2] + hdx[h][2],
@@ -1592,7 +1610,7 @@ static inline void ekf_update_cam_ransac(FpvEkf* e, const Target* gates, int num
             // shift relative to the prior prediction ordering (same gate geometry)
             float rv = hng[best] < 2 ? EKF_LONE_R_MULT * R_var : R_var;
             int fz = ekf_fuse_quad(e->P, dx_tot, xh, r_old, p_old, yaw_raw_old, sp, cp, cf->quad[q],
-                cf->qvalid[q], in_shift_h[best][q], po0[g].w, rv, lost ? 25.0f : EKF_SCALAR_CHI2);
+                cf->qvalid[q], in_shift_h[best][q], po0[g].w, rv, lost ? 25.0f : EKF_SCALAR_CHI2, g);
             if (!fz) { qout[q] = EKF_Q_SCALAR; continue; }
             used++;
             if (cf->quad_truth[q] == g) qout[q] = EKF_Q_FUSED_OK;
