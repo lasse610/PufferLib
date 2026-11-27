@@ -13,7 +13,7 @@ COMMON="--env.hover_frac=0 --env.race_frac=0 --env.room_frac=0 --env.fpv_race_fr
 --env.thrust_curve_min=0.90 --env.thrust_curve_max=1.12 --env.rate_gain_dr=0.15 --env.rate_scale_dr=0.05 \
 --env.cmd_lag_max=0.015 --env.ext_force_dr=0.05 --env.com_offset_max=0.0015 \
 --env.alpha_omega=0.002 --env.alpha_action=0.005 \
---train.ent_coef=0.002 --train.total_timesteps=${FPV_STEPS:-1500000000} --base.checkpoint_interval=200"
+--train.ent_coef=0.002 --train.total_timesteps=${FPV_STEPS:-1500000000} --base.checkpoint_interval=200 ${FPV_EXTRA:-}"
 
 FPV_CAM="--env.obs_mode=1 --env.fpv_cam_pitch=20.0 --env.fpv_corner_noise=0.015 \
 --env.fpv_drop_prob=0.05 --env.fpv_cam_hz=60.0"

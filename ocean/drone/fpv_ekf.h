@@ -16,15 +16,71 @@
 #include "dronelib.h"
 
 #define EKF_DIM 8
+#ifndef EKF_DPOS_CLAMP
+#define EKF_DPOS_CLAMP 0.4f  // max position correction from one camera frame (m)
+#endif
+#ifndef EKF_QUAD_R_STD
+#define EKF_QUAD_R_STD 0.055f // quad-mode measurement std (normalized image units)
+#endif
+#ifndef EKF_Q_VEL
+#define EKF_Q_VEL 0.09f   // per-step velocity process noise std (m/s)
+#endif
 #define EKF_MAX_VIS_GATES 3
 #define EKF_TAN_HFOV2 1.7320508f  // tan(60 deg) -> 120 deg HFOV
 #define EKF_TAN_VFOV2 1.0913085f  // tan(47.5 deg) -> 95 deg VFOV
+
+#define EKF_MAX_PTS 40
+#define EKF_MAX_QUADS 12
+#define EKF_MAX_ASSOC_CORNERS 64
 
 typedef struct {
     int count;
     int gate_id[EKF_MAX_VIS_GATES];
     float uv[EKF_MAX_VIS_GATES][8];
+    // Unlabeled detector output (fpv_det_mode == 1): bare corner points with no gate
+    // identity. pt_truth is simulation ground truth for diagnostics ONLY (gate*4+corner,
+    // -1 = clutter false positive, -2 = floor reflection); the EKF never reads it.
+    int npts;
+    float pts[EKF_MAX_PTS][2];
+    int pt_truth[EKF_MAX_PTS];
+    // Quad detector output (fpv_det_mode == 2): glowing square outlines, 4 corners in image
+    // order (sorted by angle around the centroid), with a per-corner valid mask (clipped by
+    // the frame edge or missed). quad_truth is diagnostics only (gate id, -1 clutter, -2 reflection).
+    int nquads;
+    float quad[EKF_MAX_QUADS][8];
+    int qvalid[EKF_MAX_QUADS][4];
+    int quad_truth[EKF_MAX_QUADS];
+    // Color-coded gates (fpv_color_gates): detector's gate id read from the LED color, or -1
+    // if the outline has no recognizable gate color. Flipped (upside-down) color order marks a
+    // floor reflection, which the detector drops before this point.
+    int quad_color[EKF_MAX_QUADS];
+    int quad_ctruth[EKF_MAX_QUADS][4]; // diagnostics: true gate corner index of each slot
+    int has_frame;                     // a camera frame was captured on this tick
 } EkfCamFrame;
+
+// Data-association diagnostics accumulated by ekf_update_cam_unlabeled.
+typedef struct {
+    double pts;         // detected points offered to the EKF
+    double true_pts;    // of which real gate corners
+    double assigned;    // points matched to a map corner and fused
+    double correct;     // matched to the right gate corner
+    double wrong_gate;  // matched to a corner of the wrong gate / wrong corner
+    double clutter;     // false positive or reflection that got fused
+    double ambiguous;   // rejected because two map corners fit about equally well
+    double wrong_corner; // right gate but wrong corner correspondence (quad mode)
+} EkfAssocStats;
+
+// Per-update diagnostics (simulation analysis only; uses ground-truth labels, never fed back).
+enum { EKF_Q_NONE = 0, EKF_Q_FEW_CORNERS, EKF_Q_TOO_SMALL, EKF_Q_NO_FIT, EKF_Q_AMBIG, EKF_Q_DECOY,
+       EKF_Q_TAKEN, EKF_Q_SCALAR, EKF_Q_UNCONFIRMED, EKF_Q_FUSED_OK, EKF_Q_FUSED_WRONG, EKF_Q_NCODES };
+typedef struct {
+    int frame;                 // a camera frame was processed this tick
+    int true_avail;            // real gate outlines in the frame
+    int outcome[EKF_Q_NCODES]; // outcome counts for real gate outlines
+    int fused_clutter;         // clutter / reflection outlines that got fused
+    float true_fit_ratio;      // min over NO_FIT real outlines of (correct-hyp cost / gate)
+    int reloc;                 // re-localization fired this tick
+} EkfFrameDiag;
 
 typedef struct {
     float x[EKF_DIM];
@@ -41,6 +97,11 @@ typedef struct {
     EkfCamFrame cam_ring[DRONE_HIST];
     int ring_head;
     int blind_steps;
+    int relocs;               // number of re-localizations (diagnostics)
+    int lockout_frames;       // consecutive frames whose solid outlines all failed to fit
+    float cand_dx[16][3];     // per-gate pending (unconfirmed) large correction
+    int cand_cnt[16], cand_age[16];
+    EkfFrameDiag diag;
     float act_prev[4];
 } FpvEkf;
 
@@ -215,7 +276,7 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
     }
     const float q_diag[EKF_DIM] = {
         0.002f * 0.002f, 0.002f * 0.002f, 0.002f * 0.002f,
-        0.09f * 0.09f,   0.09f * 0.09f,   0.09f * 0.09f,
+        EKF_Q_VEL * EKF_Q_VEL, EKF_Q_VEL * EKF_Q_VEL, EKF_Q_VEL * EKF_Q_VEL,
         0.0025f * 0.0025f, 0.004f * 0.004f,
     };
     for (int i = 0; i < EKF_DIM; i++) {
@@ -233,6 +294,37 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
 
     memcpy(e->x_hist[head], e->x, sizeof(e->x));
     memcpy(e->rpy_hist[head], e->rpy_cur, sizeof(e->rpy_cur));
+}
+
+// Apply an accumulated camera correction with per-frame clamps and fixed-lag history shift.
+static inline void ekf_apply_dx(FpvEkf* e, float dx_tot[EKF_DIM]) {
+    // Clamp per-frame innovation step so outlier frames never shock the policy.
+    for (int i = 0; i < 3; i++) dx_tot[i] = clampf(dx_tot[i], -EKF_DPOS_CLAMP, EKF_DPOS_CLAMP);
+    for (int i = 3; i < 6; i++) dx_tot[i] = clampf(dx_tot[i], -1.5f, 1.5f);
+    dx_tot[6] = clampf(dx_tot[6], -0.25f, 0.25f);
+    dx_tot[7] = clampf(dx_tot[7], -0.15f, 0.15f);
+
+    for (int i = 0; i < EKF_DIM; i++) {
+        e->x[i] += dx_tot[i];
+        if (e->P[i][i] < 1e-5f) e->P[i][i] = 1e-5f;
+        if (e->P[i][i] > 4.0f) e->P[i][i] = 4.0f;
+        for (int j = i + 1; j < EKF_DIM; j++) {
+            float sym = 0.5f * (e->P[i][j] + e->P[j][i]);
+            e->P[i][j] = e->P[j][i] = sym;
+        }
+    }
+    e->x[0] = clampf(e->x[0], -10.0f, 10.0f);
+    e->x[1] = clampf(e->x[1], -10.0f, 10.0f);
+    e->x[2] = clampf(e->x[2], -2.0f, 6.0f);
+    e->x[6] = ekf_wrap_pi(e->x[6]);
+    e->x[7] = clampf(e->x[7], 0.65f, 1.45f);
+    // Fixed-lag history shift so subsequent delayed updates don't double-count!
+    for (int h = 0; h < DRONE_HIST; h++) {
+        e->x_hist[h][0] += dx_tot[0];
+        e->x_hist[h][1] += dx_tot[1];
+        e->x_hist[h][2] += dx_tot[2];
+        e->x_hist[h][6] = ekf_wrap_pi(e->x_hist[h][6] + dx_tot[6]);
+    }
 }
 
 // Delayed scalar reprojection EKF update from the camera frame captured obs_latency ago.
@@ -374,35 +466,1019 @@ static inline void ekf_update_cam(FpvEkf* e, const Target* gates, int num_gates,
     }
 
     if (used > 0) {
-        // Clamp per-frame innovation step so outlier frames never shock the policy.
-        for (int i = 0; i < 3; i++) dx_tot[i] = clampf(dx_tot[i], -0.4f, 0.4f);
-        for (int i = 3; i < 6; i++) dx_tot[i] = clampf(dx_tot[i], -1.5f, 1.5f);
-        dx_tot[6] = clampf(dx_tot[6], -0.25f, 0.25f);
-        dx_tot[7] = clampf(dx_tot[7], -0.15f, 0.15f);
-
-        for (int i = 0; i < EKF_DIM; i++) {
-            e->x[i] += dx_tot[i];
-            if (e->P[i][i] < 1e-5f) e->P[i][i] = 1e-5f;
-            if (e->P[i][i] > 4.0f) e->P[i][i] = 4.0f;
-            for (int j = i + 1; j < EKF_DIM; j++) {
-                float sym = 0.5f * (e->P[i][j] + e->P[j][i]);
-                e->P[i][j] = e->P[j][i] = sym;
-            }
-        }
-        e->x[0] = clampf(e->x[0], -10.0f, 10.0f);
-        e->x[1] = clampf(e->x[1], -10.0f, 10.0f);
-        e->x[2] = clampf(e->x[2], -2.0f, 6.0f);
-        e->x[6] = ekf_wrap_pi(e->x[6]);
-        e->x[7] = clampf(e->x[7], 0.65f, 1.45f);
-        // Fixed-lag history shift so subsequent delayed updates don't double-count!
-        for (int h = 0; h < DRONE_HIST; h++) {
-            e->x_hist[h][0] += dx_tot[0];
-            e->x_hist[h][1] += dx_tot[1];
-            e->x_hist[h][2] += dx_tot[2];
-            e->x_hist[h][6] = ekf_wrap_pi(e->x_hist[h][6] + dx_tot[6]);
-        }
+        ekf_apply_dx(e, dx_tot);
         e->blind_steps = 0;
     } else {
         e->blind_steps++;
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Unlabeled detections: a real gate detector outputs bare bright corner points. It does not
+// know which gate (or which corner) each point is, it misses corners, and it fires on
+// clutter (lamps, windows) and on floor reflections of the glowing gates. The EKF therefore
+// associates every point to the known 3D gate map itself, using its own prior.
+// ---------------------------------------------------------------------------------------
+
+static inline void ekf_gate_corners(const Target* gate, Vec3 corners[4]) {
+    Vec3 rvec = {gate->normal.y, -gate->normal.x, 0.0f};
+    float rn = norm3(rvec);
+    rvec = rn > 1e-5f ? scalmul3(rvec, 1.0f / rn) : (Vec3){0.0f, -1.0f, 0.0f};
+    Vec3 uvec = {
+        rvec.y * gate->normal.z - rvec.z * gate->normal.y,
+        rvec.z * gate->normal.x - rvec.x * gate->normal.z,
+        rvec.x * gate->normal.y - rvec.y * gate->normal.x,
+    };
+    float un = norm3(uvec);
+    uvec = un > 1e-5f ? scalmul3(uvec, 1.0f / un) : (Vec3){0.0f, 0.0f, 1.0f};
+    float gr = gate->radius;
+    corners[0] = add3(sub3(gate->pos, scalmul3(rvec, gr)), scalmul3(uvec, gr));
+    corners[1] = add3(add3(gate->pos, scalmul3(rvec, gr)), scalmul3(uvec, gr));
+    corners[2] = sub3(add3(gate->pos, scalmul3(rvec, gr)), scalmul3(uvec, gr));
+    corners[3] = sub3(sub3(gate->pos, scalmul3(rvec, gr)), scalmul3(uvec, gr));
+}
+
+// Predicted normalized pixel (u, v) of world point c from the delayed state (px, py, pz,
+// yaw_bias) and delayed attitude, plus the two measurement Jacobian rows (cols 0,1,2,6).
+// Returns 0 if the point is behind / too close to the camera.
+static inline int ekf_corner_model(float px, float py, float pz, float yb,
+        float r_old, float p_old, float yaw_raw_old, float sp, float cp, Vec3 c,
+        float* u_out, float* v_out, float h[2][EKF_DIM]) {
+    float yaw_old = ekf_wrap_pi(yaw_raw_old - yb);
+    float R[9], dR[9];
+    ekf_rpy_to_R(r_old, p_old, yaw_old, R, dR);
+    float Rcw[9] = {
+        -R[1], -R[4], -R[7],
+        sp * R[0] - cp * R[2], sp * R[3] - cp * R[5], sp * R[6] - cp * R[8],
+        cp * R[0] + sp * R[2], cp * R[3] + sp * R[5], cp * R[6] + sp * R[8],
+    };
+    float dpx = c.x - px, dpy = c.y - py, dpz = c.z - pz;
+    float pcx = Rcw[0] * dpx + Rcw[1] * dpy + Rcw[2] * dpz;
+    float pcy = Rcw[3] * dpx + Rcw[4] * dpy + Rcw[5] * dpz;
+    float pcz = Rcw[6] * dpx + Rcw[7] * dpy + Rcw[8] * dpz;
+    if (pcz < 0.15f) return 0;
+    float inv_z = 1.0f / pcz;
+    *u_out = (pcx * inv_z) / EKF_TAN_HFOV2;
+    *v_out = (pcy * inv_z) / EKF_TAN_VFOV2;
+    float dRcw[9] = {
+        -dR[1], -dR[4], -dR[7],
+        sp * dR[0] - cp * dR[2], sp * dR[3] - cp * dR[5], sp * dR[6] - cp * dR[8],
+        cp * dR[0] + sp * dR[2], cp * dR[3] + sp * dR[5], cp * dR[6] + sp * dR[8],
+    };
+    float dpc_yb[3] = {
+        -(dRcw[0] * dpx + dRcw[1] * dpy + dRcw[2] * dpz),
+        -(dRcw[3] * dpx + dRcw[4] * dpy + dRcw[5] * dpz),
+        -(dRcw[6] * dpx + dRcw[7] * dpy + dRcw[8] * dpz),
+    };
+    float ju0 = inv_z / EKF_TAN_HFOV2, ju2 = -(pcx * inv_z * inv_z) / EKF_TAN_HFOV2;
+    float jv1 = inv_z / EKF_TAN_VFOV2, jv2 = -(pcy * inv_z * inv_z) / EKF_TAN_VFOV2;
+    memset(h, 0, 2 * EKF_DIM * sizeof(float));
+    for (int k = 0; k < 3; k++) {
+        h[0][k] = -(ju0 * Rcw[k] + ju2 * Rcw[6 + k]);
+        h[1][k] = -(jv1 * Rcw[3 + k] + jv2 * Rcw[6 + k]);
+    }
+    h[0][6] = ju0 * dpc_yb[0] + ju2 * dpc_yb[2];
+    h[1][6] = jv1 * dpc_yb[1] + jv2 * dpc_yb[2];
+    return 1;
+}
+
+static inline float ekf_innov_var(const FpvEkf* e, const float h[EKF_DIM], float R_var) {
+    const int idx[4] = {0, 1, 2, 6};
+    float S = R_var;
+    for (int a = 0; a < 4; a++)
+        for (int b = 0; b < 4; b++)
+            S += h[idx[a]] * e->P[idx[a]][idx[b]] * h[idx[b]];
+    return S;
+}
+
+#define EKF_ASSOC_CHI2 9.21f      // 2-dof 99% gate for a point-to-corner match
+#define EKF_ASSOC_CHI2_LOST 40.0f // widened gate after a long blind spell (re-acquire)
+#define EKF_ASSOC_AMBIG 4.0f      // second-best match must be this much worse (chi2 units)
+#ifndef EKF_SCALAR_CHI2
+#define EKF_SCALAR_CHI2 9.0f      // per-axis innovation gate during the sequential update
+#endif
+#ifndef EKF_ASSOC_INFL
+#define EKF_ASSOC_INFL 1.0f       // inflate innovation variance during association (model mismatch)
+#endif
+#ifndef EKF_MIN_GATE_CORNERS
+#define EKF_MIN_GATE_CORNERS 1    // a gate is trusted only if >= this many of its corners match
+#endif
+
+static inline void ekf_update_cam_unlabeled(FpvEkf* e, const Target* gates, int num_gates,
+        float cam_pitch_nom_rad, int obs_latency_true, int obs_latency_nom, EkfAssocStats* st) {
+    int cidx = (e->ring_head - obs_latency_true + DRONE_HIST) % DRONE_HIST;
+    const EkfCamFrame* cf = &e->cam_ring[cidx];
+    if (cf->npts <= 0) {
+        e->blind_steps++;
+        return;
+    }
+    int hidx = (e->ring_head - obs_latency_nom + DRONE_HIST) % DRONE_HIST;
+    float r_old = e->rpy_hist[hidx][0];
+    float p_old = e->rpy_hist[hidx][1];
+    float yaw_raw_old = e->rpy_hist[hidx][2];
+    float cp = cosf(cam_pitch_nom_rad), sp = sinf(cam_pitch_nom_rad);
+    const float R_var = 0.055f * 0.055f;
+    const float* xh = e->x_hist[hidx];
+
+    // 1. Predict every map corner once from the delayed prior.
+    int nc = 0;
+    Vec3 cw[EKF_MAX_ASSOC_CORNERS];
+    int cid[EKF_MAX_ASSOC_CORNERS];
+    float cu[EKF_MAX_ASSOC_CORNERS], cv[EKF_MAX_ASSOC_CORNERS];
+    float su[EKF_MAX_ASSOC_CORNERS], sv[EKF_MAX_ASSOC_CORNERS];
+    for (int g = 0; g < num_gates && nc + 4 <= EKF_MAX_ASSOC_CORNERS; g++) {
+        Vec3 corners[4];
+        ekf_gate_corners(&gates[g], corners);
+        for (int k = 0; k < 4; k++) {
+            float u, v, h[2][EKF_DIM];
+            if (!ekf_corner_model(xh[0], xh[1], xh[2], xh[6], r_old, p_old, yaw_raw_old,
+                    sp, cp, corners[k], &u, &v, h)) continue;
+            if (fabsf(u) > 1.3f || fabsf(v) > 1.3f) continue;
+            cw[nc] = corners[k];
+            cid[nc] = 4 * g + k;
+            cu[nc] = u;
+            cv[nc] = v;
+            su[nc] = ekf_innov_var(e, h[0], R_var);
+            sv[nc] = ekf_innov_var(e, h[1], R_var);
+            nc++;
+        }
+    }
+
+    // 2. Gated nearest-neighbour association with an ambiguity test, then greedy 1-to-1.
+    float gate_chi2 = e->blind_steps > 15 ? EKF_ASSOC_CHI2_LOST : EKF_ASSOC_CHI2;
+    int best_c[EKF_MAX_PTS];
+    float best_d[EKF_MAX_PTS];
+    for (int p = 0; p < cf->npts; p++) {
+        if (st) {
+            st->pts += 1.0;
+            if (cf->pt_truth[p] >= 0) st->true_pts += 1.0;
+        }
+        float d1 = 1e30f, d2 = 1e30f;
+        int c1 = -1;
+        for (int c = 0; c < nc; c++) {
+            float du = cf->pts[p][0] - cu[c], dv = cf->pts[p][1] - cv[c];
+            float d = du * du / su[c] + dv * dv / sv[c];
+            if (d < d1) { d2 = d1; d1 = d; c1 = c; }
+            else if (d < d2) { d2 = d; }
+        }
+        best_c[p] = -1;
+        best_d[p] = d1;
+        if (c1 < 0 || d1 > gate_chi2) continue;
+        if (d2 - d1 < EKF_ASSOC_AMBIG) {
+            if (st) st->ambiguous += 1.0;
+            continue;
+        }
+        best_c[p] = c1;
+    }
+    // Gate-level consensus: a lone clutter point can match one corner, but rarely 2+ corners
+    // of the same gate at once. Drop matches whose gate lacks enough distinct corner support.
+    int gate_support[EKF_MAX_ASSOC_CORNERS / 4] = {0};
+    int corner_seen[EKF_MAX_ASSOC_CORNERS] = {0};
+    for (int p = 0; p < cf->npts; p++) {
+        int c = best_c[p];
+        if (c < 0 || corner_seen[c]) continue;
+        corner_seen[c] = 1;
+        gate_support[cid[c] / 4]++;
+    }
+    for (int p = 0; p < cf->npts; p++)
+        if (best_c[p] >= 0 && gate_support[cid[best_c[p]] / 4] < EKF_MIN_GATE_CORNERS) best_c[p] = -1;
+    int corner_taken[EKF_MAX_ASSOC_CORNERS] = {0};
+    int order[EKF_MAX_PTS];
+    int no = 0;
+    for (int p = 0; p < cf->npts; p++) if (best_c[p] >= 0) order[no++] = p;
+    for (int a = 1; a < no; a++) { // insertion sort by match cost (best first)
+        int t = order[a], b = a - 1;
+        while (b >= 0 && best_d[order[b]] > best_d[t]) { order[b + 1] = order[b]; b--; }
+        order[b + 1] = t;
+    }
+
+    // 3. Sequential scalar updates on the accepted matches (re-linearized each point).
+    float dx_tot[EKF_DIM] = {0};
+    int used = 0;
+    for (int a = 0; a < no; a++) {
+        int p = order[a];
+        int c = best_c[p];
+        if (corner_taken[c]) continue;
+        corner_taken[c] = 1;
+        float u, v, h[2][EKF_DIM];
+        if (!ekf_corner_model(xh[0] + dx_tot[0], xh[1] + dx_tot[1], xh[2] + dx_tot[2],
+                xh[6] + dx_tot[6], r_old, p_old, yaw_raw_old, sp, cp, cw[c], &u, &v, h)) continue;
+        float res_v[2] = {cf->pts[p][0] - u, cf->pts[p][1] - v};
+        int fused = 0;
+        for (int r = 0; r < 2; r++) {
+            float Ph[EKF_DIM];
+            for (int i = 0; i < EKF_DIM; i++)
+                Ph[i] = e->P[i][0] * h[r][0] + e->P[i][1] * h[r][1] +
+                        e->P[i][2] * h[r][2] + e->P[i][6] * h[r][6];
+            float S = R_var + h[r][0] * Ph[0] + h[r][1] * Ph[1] + h[r][2] * Ph[2] + h[r][6] * Ph[6];
+            if (S < 1e-8f) continue;
+            if (res_v[r] * res_v[r] / S > (e->blind_steps > 15 ? 25.0f : EKF_SCALAR_CHI2)) continue;
+            float invS = 1.0f / S;
+            for (int i = 0; i < EKF_DIM; i++) {
+                float Ki = Ph[i] * invS;
+                dx_tot[i] += Ki * res_v[r];
+                for (int j = 0; j < EKF_DIM; j++) e->P[i][j] -= Ki * Ph[j];
+            }
+            fused = 1;
+        }
+        if (!fused) continue;
+        used++;
+        if (st) {
+            st->assigned += 1.0;
+            int truth = cf->pt_truth[p];
+            if (truth == cid[c]) st->correct += 1.0;
+            else if (truth >= 0) st->wrong_gate += 1.0;
+            else st->clutter += 1.0;
+        }
+    }
+
+    if (used > 0) {
+        ekf_apply_dx(e, dx_tot);
+        e->blind_steps = 0;
+    } else {
+        e->blind_steps++;
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Quad-level association (fpv_det_mode == 2). Each detected outline is matched as a whole
+// to a predicted gate outline: all its valid corners must fit simultaneously, which random
+// clutter almost never does. Both detected and predicted corners are put in the same image
+// order (angle around centroid) and all 4 cyclic shifts are tried, so front/back views and
+// large roll angles need no labeling.
+// ---------------------------------------------------------------------------------------
+
+static inline void ekf_image_order(const float uv[8], int order[4]) {
+#ifdef EKF_QUAD_TRUE_ORDER
+    for (int k = 0; k < 4; k++) order[k] = k; (void)uv; return;
+#endif
+    float uc = 0.25f * (uv[0] + uv[2] + uv[4] + uv[6]);
+    float vc = 0.25f * (uv[1] + uv[3] + uv[5] + uv[7]);
+    float ang[4];
+    for (int k = 0; k < 4; k++) { order[k] = k; ang[k] = atan2f(uv[2 * k + 1] - vc, uv[2 * k] - uc); }
+    for (int a = 1; a < 4; a++) {
+        int t = order[a], b = a - 1;
+        while (b >= 0 && ang[order[b]] > ang[t]) { order[b + 1] = order[b]; b--; }
+        order[b + 1] = t;
+    }
+}
+
+static inline float ekf_chi2_99(int dof) {
+    static const float tab[9] = {0.0f, 6.63f, 9.21f, 11.34f, 13.28f, 15.09f, 16.81f, 18.48f, 20.09f};
+    return dof >= 1 && dof <= 8 ? tab[dof] : 20.09f;
+}
+
+#define EKF_QUAD_AMBIG 6.0f
+#ifndef EKF_LOCKOUT_FRAMES
+#define EKF_LOCKOUT_FRAMES 0      // consecutive frames of solid-but-unfit outlines before inflating P (0=off)
+#endif
+#ifndef EKF_LOCKOUT_INFL
+#define EKF_LOCKOUT_INFL 0.10f    // position std added per lock-out frame (m); velocity gets 2x
+#endif
+#ifndef EKF_QUAD_MIN_EXTENT
+#define EKF_QUAD_MIN_EXTENT 0.06f // ignore outlines smaller than ~19 px (corners drown in noise)
+#endif
+#ifndef EKF_QUAD_MIN_SIDE
+#define EKF_QUAD_MIN_SIDE 0.04f  // min distance between any two detected corners (~13 px)
+#endif
+#ifndef EKF_QUAD_MIN_NV
+#define EKF_QUAD_MIN_NV 2
+#endif
+#ifdef EKF_DEBUG
+static const void* ekf_dbg_target = 0;
+#endif
+
+
+// Re-localization when lost: with roll/pitch from CRSF and the current yaw estimate, one
+// detected outline matched to gate g with cyclic shift sh pins the camera position by linear
+// least squares (each corner ray gives cross(X - p, d) = 0). Every (quad, gate, shift)
+// hypothesis is scored by how many detected corners the resulting pose explains; the best
+// unambiguous hypothesis (prefer near the old estimate) resets the position.
+#ifndef EKF_RELOC_BLIND
+#define EKF_RELOC_BLIND 15
+#endif
+static inline int ekf_solve3(float A[3][3], const float b[3], float x[3]) {
+    float det = A[0][0] * (A[1][1] * A[2][2] - A[1][2] * A[2][1])
+              - A[0][1] * (A[1][0] * A[2][2] - A[1][2] * A[2][0])
+              + A[0][2] * (A[1][0] * A[2][1] - A[1][1] * A[2][0]);
+    if (fabsf(det) < 1e-9f) return 0;
+    for (int c = 0; c < 3; c++) {
+        float M[3][3];
+        memcpy(M, A, sizeof(M));
+        for (int r = 0; r < 3; r++) M[r][c] = b[r];
+        x[c] = (M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1])
+              - M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0])
+              + M[0][2] * (M[1][0] * M[2][1] - M[1][1] * M[2][0])) / det;
+    }
+    return 1;
+}
+
+static inline int ekf_try_relocalize(FpvEkf* e, const Target* gates, int num_gates,
+        float cam_pitch_nom_rad, const EkfCamFrame* cf, int hidx) {
+    float r_old = e->rpy_hist[hidx][0], p_old = e->rpy_hist[hidx][1];
+    float yb = e->x_hist[hidx][6];
+    float yaw_old = ekf_wrap_pi(e->rpy_hist[hidx][2] - yb);
+    float cp = cosf(cam_pitch_nom_rad), sp = sinf(cam_pitch_nom_rad);
+    float R[9];
+    ekf_rpy_to_R(r_old, p_old, yaw_old, R, NULL);
+    float Rcw[9] = {
+        -R[1], -R[4], -R[7],
+        sp * R[0] - cp * R[2], sp * R[3] - cp * R[5], sp * R[6] - cp * R[8],
+        cp * R[0] + sp * R[2], cp * R[3] + sp * R[5], cp * R[6] + sp * R[8],
+    };
+    int ng = num_gates < EKF_MAX_ASSOC_CORNERS / 8 ? num_gates : EKF_MAX_ASSOC_CORNERS / 8;
+    float lo[3] = {1e9f, 1e9f, 0.05f}, hi[3] = {-1e9f, -1e9f, 3.0f};
+    for (int g = 0; g < ng; g++) {
+        lo[0] = fminf(lo[0], gates[g].pos.x - 1.5f); hi[0] = fmaxf(hi[0], gates[g].pos.x + 1.5f);
+        lo[1] = fminf(lo[1], gates[g].pos.y - 1.5f); hi[1] = fmaxf(hi[1], gates[g].pos.y + 1.5f);
+    }
+    Vec3 gc[EKF_MAX_ASSOC_CORNERS / 8][4];
+    for (int g = 0; g < ng; g++) ekf_gate_corners(&gates[g], gc[g]);
+
+    float best_score = -1e9f, second_score = -1e9f;
+    float best_p[3] = {0};
+    const float sig2 = 0.04f * 0.04f;
+    for (int q = 0; q < cf->nquads; q++) {
+        int nv = 0;
+        for (int k = 0; k < 4; k++) nv += cf->qvalid[q][k];
+        if (nv < 3) continue;
+        for (int g = 0; g < ng; g++) {
+            if (cf->quad_color[q] >= 0 && g != cf->quad_color[q]) continue;
+            float pu[4], pv[4];
+            int ord[4];
+            // Image order of the gate's corners as seen from roughly in front: we try all
+            // 4 shifts AND both winding directions (front / back view) below.
+            for (int wind = 0; wind < 2; wind++) {
+                for (int sh = 0; sh < 4; sh++) {
+                    float A[3][3] = {{0}}, b[3] = {0};
+                    for (int k = 0; k < 4; k++) {
+                        if (!cf->qvalid[q][k]) continue;
+                        int j = wind == 0 ? (k + sh) & 3 : (sh - k + 8) & 3;
+                        Vec3 X = gc[g][j];
+                        float dc[3] = {cf->quad[q][2 * k] * EKF_TAN_HFOV2, cf->quad[q][2 * k + 1] * EKF_TAN_VFOV2, 1.0f};
+                        float d[3] = { // world ray = Rcw^T dc
+                            Rcw[0] * dc[0] + Rcw[3] * dc[1] + Rcw[6] * dc[2],
+                            Rcw[1] * dc[0] + Rcw[4] * dc[1] + Rcw[7] * dc[2],
+                            Rcw[2] * dc[0] + Rcw[5] * dc[1] + Rcw[8] * dc[2],
+                        };
+                        float dn = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                        for (int c = 0; c < 3; c++) d[c] /= dn;
+                        // (I - d d^T)(p - X) = 0  ->  accumulate normal equations
+                        float x[3] = {X.x, X.y, X.z};
+                        for (int r = 0; r < 3; r++)
+                            for (int c = 0; c < 3; c++) {
+                                float m = (r == c ? 1.0f : 0.0f) - d[r] * d[c];
+                                A[r][c] += m;
+                                b[r] += m * x[c];
+                            }
+                    }
+                    float pos[3];
+                    if (!ekf_solve3(A, b, pos)) continue;
+                    if (pos[0] < lo[0] || pos[0] > hi[0] || pos[1] < lo[1] || pos[1] > hi[1] ||
+                        pos[2] < lo[2] || pos[2] > hi[2]) continue;
+                    // Score: corners of ALL detected quads explained by some map corner.
+                    float score = 0.0f;
+                    for (int g2 = 0; g2 < ng; g2++) {
+                        for (int k2 = 0; k2 < 4; k2++) {
+                            Vec3 X = gc[g2][k2];
+                            float dpx = X.x - pos[0], dpy = X.y - pos[1], dpz = X.z - pos[2];
+                            float pcz = Rcw[6] * dpx + Rcw[7] * dpy + Rcw[8] * dpz;
+                            if (pcz < 0.15f) { pu[k2] = 9.0f; pv[k2] = 9.0f; continue; }
+                            pu[k2] = ((Rcw[0] * dpx + Rcw[1] * dpy + Rcw[2] * dpz) / pcz) / EKF_TAN_HFOV2;
+                            pv[k2] = ((Rcw[3] * dpx + Rcw[4] * dpy + Rcw[5] * dpz) / pcz) / EKF_TAN_VFOV2;
+                        }
+                        for (int q2 = 0; q2 < cf->nquads; q2++)
+                            for (int k = 0; k < 4; k++) {
+                                if (!cf->qvalid[q2][k]) continue;
+                                float bd = 1e9f;
+                                for (int k2 = 0; k2 < 4; k2++) {
+                                    float du = cf->quad[q2][2 * k] - pu[k2], dv = cf->quad[q2][2 * k + 1] - pv[k2];
+                                    bd = fminf(bd, du * du + dv * dv);
+                                }
+                                if (bd < 9.0f * sig2) score += 1.0f;
+                            }
+                    }
+                    float dpx = pos[0] - e->x_hist[hidx][0], dpy = pos[1] - e->x_hist[hidx][1], dpz = pos[2] - e->x_hist[hidx][2];
+                    score -= 0.5f * sqrtf(dpx * dpx + dpy * dpy + dpz * dpz); // weak prior
+                    if (score > best_score) {
+                        if (fabsf(best_p[0] - pos[0]) + fabsf(best_p[1] - pos[1]) + fabsf(best_p[2] - pos[2]) > 0.3f)
+                            second_score = best_score;
+                        best_score = score;
+                        memcpy(best_p, pos, sizeof(best_p));
+                    } else if (score > second_score &&
+                            fabsf(best_p[0] - pos[0]) + fabsf(best_p[1] - pos[1]) + fabsf(best_p[2] - pos[2]) > 0.3f) {
+                        second_score = score;
+                    }
+                    (void)ord;
+                }
+            }
+        }
+    }
+    if (best_score < 3.0f || best_score - second_score < 1.0f) return 0;
+    float dx[3] = {best_p[0] - e->x_hist[hidx][0], best_p[1] - e->x_hist[hidx][1], best_p[2] - e->x_hist[hidx][2]};
+    for (int c = 0; c < 3; c++) {
+        e->x[c] += dx[c];
+        for (int h = 0; h < DRONE_HIST; h++) e->x_hist[h][c] += dx[c];
+    }
+    for (int i = 0; i < EKF_DIM; i++)
+        for (int c = 0; c < 6; c++) { e->P[i][c] = 0.0f; e->P[c][i] = 0.0f; }
+    for (int c = 0; c < 3; c++) e->P[c][c] = 0.15f * 0.15f;
+    for (int c = 3; c < 6; c++) e->P[c][c] = 0.6f * 0.6f;
+    e->blind_steps = 0;
+    e->relocs++;
+    return 1;
+}
+
+// Sequential scalar fusion of one matched outline into (P, dx_tot), re-linearized at the
+// running correction. Used both for the real update and, on copies, to measure the
+// correction an outline would cause on its own. Returns 1 if any corner axis was fused.
+static inline int ekf_fuse_quad(float P[EKF_DIM][EKF_DIM], float dx_tot[EKF_DIM], const float* xh,
+        float r_old, float p_old, float yaw_raw_old, float sp, float cp, const float quad[8],
+        const int qvalid[4], int shift, const Vec3 pwg[4], float R_var, float scalar_gate) {
+    int fused_any = 0;
+    for (int k = 0; k < 4; k++) {
+        if (!qvalid[k]) continue;
+        int j = (k + shift) & 3;
+        float u, v, h[2][EKF_DIM];
+        if (!ekf_corner_model(xh[0] + dx_tot[0], xh[1] + dx_tot[1], xh[2] + dx_tot[2],
+                xh[6] + dx_tot[6], r_old, p_old, yaw_raw_old, sp, cp, pwg[j], &u, &v, h)) continue;
+        float res_v[2] = {quad[2 * k] - u, quad[2 * k + 1] - v};
+        for (int r = 0; r < 2; r++) {
+            float Ph[EKF_DIM];
+            for (int i = 0; i < EKF_DIM; i++)
+                Ph[i] = P[i][0] * h[r][0] + P[i][1] * h[r][1] + P[i][2] * h[r][2] + P[i][6] * h[r][6];
+            float S = R_var + h[r][0] * Ph[0] + h[r][1] * Ph[1] + h[r][2] * Ph[2] + h[r][6] * Ph[6];
+            if (S < 1e-8f) continue;
+            if (res_v[r] * res_v[r] / S > scalar_gate) continue;
+            float invS = 1.0f / S;
+            for (int i = 0; i < EKF_DIM; i++) {
+                float Ki = Ph[i] * invS;
+                dx_tot[i] += Ki * res_v[r];
+                for (int jj = 0; jj < EKF_DIM; jj++) P[i][jj] -= Ki * Ph[jj];
+            }
+            fused_any = 1;
+        }
+    }
+    return fused_any;
+}
+
+// Corroboration (robustness against clutter): a correction larger than EKF_TRUST_DX is only
+// fused when another gate in the same frame implies the same correction (spatial) or the same
+// gate implied it consistently over EKF_CONFIRM_FRAMES frames (temporal). 0 disables.
+#ifndef EKF_CONFIRM_FRAMES
+#define EKF_CONFIRM_FRAMES 0
+#endif
+#ifndef EKF_TRUST_DX
+#define EKF_TRUST_DX 0.08f
+#endif
+#ifndef EKF_AGREE_DX
+#define EKF_AGREE_DX 0.08f
+#endif
+#ifndef EKF_CAND_MAXAGE
+#define EKF_CAND_MAXAGE 6
+#endif
+#ifndef EKF_LOST_CHI2_MULT
+#define EKF_LOST_CHI2_MULT 4.0f
+#endif
+
+static inline void ekf_update_cam_quads(FpvEkf* e, const Target* gates, int num_gates,
+        float cam_pitch_nom_rad, int obs_latency_true, int obs_latency_nom, EkfAssocStats* st) {
+    int cidx = (e->ring_head - obs_latency_true + DRONE_HIST) % DRONE_HIST;
+    const EkfCamFrame* cf = &e->cam_ring[cidx];
+    memset(&e->diag, 0, sizeof(e->diag));
+    e->diag.frame = cf->has_frame;
+    e->diag.true_fit_ratio = -1.0f;
+    for (int q = 0; q < cf->nquads; q++) e->diag.true_avail += cf->quad_truth[q] >= 0;
+    if (cf->nquads <= 0) { e->blind_steps++; return; }
+    int qout[EKF_MAX_QUADS];
+    for (int q = 0; q < cf->nquads; q++) qout[q] = EKF_Q_NONE;
+    int hidx = (e->ring_head - obs_latency_nom + DRONE_HIST) % DRONE_HIST;
+    float r_old = e->rpy_hist[hidx][0], p_old = e->rpy_hist[hidx][1], yaw_raw_old = e->rpy_hist[hidx][2];
+    float cp = cosf(cam_pitch_nom_rad), sp = sinf(cam_pitch_nom_rad);
+    const float R_var = EKF_QUAD_R_STD * EKF_QUAD_R_STD;
+    const float* xh = e->x_hist[hidx];
+
+    // 1. Predicted outline (image-ordered) of every gate fully in front of the camera, plus
+    //    each gate's floor reflection (mirror through z = 0) as an explicit decoy: an outline
+    //    that is better explained by a reflection is discarded instead of corrupting the fix.
+    enum { MG = EKF_MAX_ASSOC_CORNERS / 4 };
+    int ng = num_gates < MG / 2 ? num_gates : MG / 2;
+    int nh = 2 * ng; // hypotheses: [0, ng) real gates, [ng, 2ng) reflections
+    int pred_ok[MG] = {0};
+    Vec3 pw[MG][4];
+    float pu[MG][4], pv[MG][4], psu[MG][4], psv[MG][4];
+    int pord[MG][4];
+    for (int hg = 0; hg < nh; hg++) {
+        Vec3 corners[4];
+        ekf_gate_corners(&gates[hg % ng], corners);
+        if (hg >= ng) for (int k = 0; k < 4; k++) corners[k].z = -corners[k].z;
+        float uv[8], su[4], sv[4];
+        int ok = 1;
+        for (int k = 0; k < 4 && ok; k++) {
+            float h[2][EKF_DIM];
+            ok = ekf_corner_model(xh[0], xh[1], xh[2], xh[6], r_old, p_old, yaw_raw_old,
+                sp, cp, corners[k], &uv[2 * k], &uv[2 * k + 1], h);
+            if (ok) { su[k] = EKF_ASSOC_INFL * ekf_innov_var(e, h[0], R_var); sv[k] = EKF_ASSOC_INFL * ekf_innov_var(e, h[1], R_var); }
+        }
+        if (!ok) continue;
+        float uc = 0.25f * (uv[0] + uv[2] + uv[4] + uv[6]), vc = 0.25f * (uv[1] + uv[3] + uv[5] + uv[7]);
+        if (fabsf(uc) > 2.0f || fabsf(vc) > 2.0f) continue;
+        int ord[4];
+        ekf_image_order(uv, ord);
+        for (int k = 0; k < 4; k++) {
+            int o = ord[k];
+            pw[hg][k] = corners[o];
+            pord[hg][k] = o;
+            pu[hg][k] = uv[2 * o]; pv[hg][k] = uv[2 * o + 1];
+            psu[hg][k] = su[o]; psv[hg][k] = sv[o];
+        }
+        pred_ok[hg] = 1;
+    }
+
+    // 2. Match each detected quad to the best (gate, cyclic shift).
+    int lost = e->blind_steps > 15 || (EKF_CONFIRM_FRAMES > 0 && e->lockout_frames >= 2);
+    float lost_mult = lost ? EKF_LOST_CHI2_MULT : 1.0f;
+    int m_gate[EKF_MAX_QUADS], m_shift[EKF_MAX_QUADS];
+    float m_cost[EKF_MAX_QUADS];
+    for (int q = 0; q < cf->nquads; q++) {
+        if (st) { st->pts += 1.0; if (cf->quad_truth[q] >= 0) st->true_pts += 1.0; }
+        m_gate[q] = -1;
+        int nv = 0;
+        for (int k = 0; k < 4; k++) nv += cf->qvalid[q][k];
+        if (nv < EKF_QUAD_MIN_NV) { qout[q] = EKF_Q_FEW_CORNERS; continue; }
+        float ext = 0.0f;
+        for (int a = 0; a < 4; a++)
+            for (int b = a + 1; b < 4; b++) {
+                if (!cf->qvalid[q][a] || !cf->qvalid[q][b]) continue;
+                float du = cf->quad[q][2 * a] - cf->quad[q][2 * b], dv = cf->quad[q][2 * a + 1] - cf->quad[q][2 * b + 1];
+                ext = fmaxf(ext, sqrtf(du * du + dv * dv));
+            }
+        if (ext < EKF_QUAD_MIN_EXTENT) { qout[q] = EKF_Q_TOO_SMALL; continue; }
+        // Degenerate (edge-on) outline: two corners nearly coincide, so the corner order is
+        // unrecoverable and the outline carries little information. Skip it.
+        float dmin = 1e9f;
+        for (int a = 0; a < 4; a++)
+            for (int b = a + 1; b < 4; b++) {
+                if (!cf->qvalid[q][a] || !cf->qvalid[q][b]) continue;
+                float du = cf->quad[q][2 * a] - cf->quad[q][2 * b], dv = cf->quad[q][2 * a + 1] - cf->quad[q][2 * b + 1];
+                dmin = fminf(dmin, sqrtf(du * du + dv * dv));
+            }
+        if (dmin < EKF_QUAD_MIN_SIDE) { qout[q] = EKF_Q_TOO_SMALL; continue; }
+        float best = 1e30f, second = 1e30f, ctrue = 1e30f;
+        int bg = -1, bs = 0;
+        int qc = cf->quad_color[q];
+        for (int g = 0; g < nh; g++) {
+            if (!pred_ok[g]) continue;
+            if (qc >= 0 && g != qc) continue; // color tells us which gate this is
+            for (int sh = 0; sh < 4; sh++) {
+#ifdef EKF_QUAD_TRUE_ORDER
+                if (sh) continue;
+#endif
+                float cost = 0.0f;
+                for (int k = 0; k < 4; k++) {
+                    if (!cf->qvalid[q][k]) continue;
+                    int j = (k + sh) & 3;
+                    float du = cf->quad[q][2 * k] - pu[g][j], dv = cf->quad[q][2 * k + 1] - pv[g][j];
+                    cost += du * du / psu[g][j] + dv * dv / psv[g][j];
+                }
+                if (g == cf->quad_truth[q] && cost < ctrue) ctrue = cost;
+                // Ambiguity is only judged between DIFFERENT gates: shifts of the same gate
+                // are inherently ambiguous for partial outlines and the best one is used.
+                if (cost < best) {
+                    if (g != bg) second = best;
+                    best = cost; bg = g; bs = sh;
+                } else if (g != bg && cost < second) second = cost;
+            }
+        }
+        if (bg < 0 || best > lost_mult * ekf_chi2_99(2 * nv)) {
+            qout[q] = EKF_Q_NO_FIT;
+            if (cf->quad_truth[q] >= 0) {
+                float ratio = ctrue / (lost_mult * ekf_chi2_99(2 * nv));
+                if (e->diag.true_fit_ratio < 0.0f || ratio < e->diag.true_fit_ratio) e->diag.true_fit_ratio = ratio;
+            }
+            continue;
+        }
+        if (second - best < EKF_QUAD_AMBIG) { qout[q] = EKF_Q_AMBIG; if (st) st->ambiguous += 1.0; continue; }
+#ifdef EKF_DEBUG
+        if (e == ekf_dbg_target)
+            printf("    q%d truth=%d nv=%d best=%d(sh%d) cost=%.1f second=%.1f blind=%d Ppos=%.3f\n", q,
+                cf->quad_truth[q], nv, bg, bs, best, second, e->blind_steps, sqrtf(e->P[0][0] + e->P[1][1] + e->P[2][2]));
+#endif
+        if (bg >= ng) { qout[q] = EKF_Q_DECOY; continue; } // explained by a floor reflection: discard
+        m_gate[q] = bg; m_shift[q] = bs; m_cost[q] = best / (float)nv;
+    }
+
+    // 3. One quad per gate (best first), then sequential scalar fusion of its corners.
+    int order[EKF_MAX_QUADS], no = 0;
+    for (int q = 0; q < cf->nquads; q++) if (m_gate[q] >= 0) order[no++] = q;
+    for (int a = 1; a < no; a++) {
+        int t = order[a], b = a - 1;
+        while (b >= 0 && m_cost[order[b]] > m_cost[t]) { order[b + 1] = order[b]; b--; }
+        order[b + 1] = t;
+    }
+    int gate_taken[MG] = {0};
+    int sel[EKF_MAX_QUADS], nsel = 0;
+    for (int a = 0; a < no; a++) {
+        int q = order[a], g = m_gate[q];
+        if (gate_taken[g]) { qout[q] = EKF_Q_TAKEN; continue; }
+        gate_taken[g] = 1;
+        sel[nsel++] = q;
+    }
+    float scalar_gate = lost_mult * EKF_SCALAR_CHI2;
+    int accept[EKF_MAX_QUADS];
+    for (int i = 0; i < nsel; i++) accept[i] = 1;
+    if (EKF_CONFIRM_FRAMES > 0) {
+        float qdx[EKF_MAX_QUADS][3];
+        int qfz[EKF_MAX_QUADS];
+        for (int i = 0; i < nsel; i++) {
+            int q = sel[i], g = m_gate[q];
+            float Pl[EKF_DIM][EKF_DIM], dxl[EKF_DIM] = {0};
+            memcpy(Pl, e->P, sizeof(Pl));
+            qfz[i] = ekf_fuse_quad(Pl, dxl, xh, r_old, p_old, yaw_raw_old, sp, cp, cf->quad[q],
+                cf->qvalid[q], m_shift[q], pw[g], R_var, scalar_gate);
+            for (int c = 0; c < 3; c++) qdx[i][c] = dxl[c];
+        }
+        for (int g = 0; g < 16; g++) if (++e->cand_age[g] > EKF_CAND_MAXAGE) e->cand_cnt[g] = 0;
+        for (int i = 0; i < nsel; i++) {
+            int q = sel[i], g = m_gate[q];
+            accept[i] = 0;
+            if (!qfz[i]) continue;
+            float mag = sqrtf(qdx[i][0] * qdx[i][0] + qdx[i][1] * qdx[i][1] + qdx[i][2] * qdx[i][2]);
+            if (!lost && mag <= EKF_TRUST_DX) { accept[i] = 1; }
+            for (int j = 0; j < nsel && !accept[i]; j++) { // spatial: another gate agrees
+                if (j == i || !qfz[j]) continue;
+                float dd = 0.0f;
+                for (int c = 0; c < 3; c++) dd += (qdx[i][c] - qdx[j][c]) * (qdx[i][c] - qdx[j][c]);
+                if (sqrtf(dd) < EKF_AGREE_DX) accept[i] = 1;
+            }
+            if (g < 16) { // temporal: same gate, same correction, several frames in a row
+                float dd = 0.0f;
+                for (int c = 0; c < 3; c++) dd += (qdx[i][c] - e->cand_dx[g][c]) * (qdx[i][c] - e->cand_dx[g][c]);
+                if (e->cand_cnt[g] > 0 && sqrtf(dd) < EKF_AGREE_DX) e->cand_cnt[g]++;
+                else e->cand_cnt[g] = 1;
+                for (int c = 0; c < 3; c++) e->cand_dx[g][c] = qdx[i][c];
+                e->cand_age[g] = 0;
+                if (e->cand_cnt[g] >= EKF_CONFIRM_FRAMES) accept[i] = 1;
+            }
+        }
+    }
+    float dx_tot[EKF_DIM] = {0};
+    int used = 0;
+    for (int i = 0; i < nsel; i++) {
+        int q = sel[i], g = m_gate[q];
+        if (!accept[i]) { qout[q] = EKF_Q_UNCONFIRMED; continue; }
+        int fused_any = ekf_fuse_quad(e->P, dx_tot, xh, r_old, p_old, yaw_raw_old, sp, cp,
+            cf->quad[q], cf->qvalid[q], m_shift[q], pw[g], R_var, scalar_gate);
+        if (!fused_any) { qout[q] = EKF_Q_SCALAR; continue; }
+        used++;
+        if (cf->quad_truth[q] == g) qout[q] = EKF_Q_FUSED_OK;
+        else if (cf->quad_truth[q] >= 0) qout[q] = EKF_Q_FUSED_WRONG;
+        else e->diag.fused_clutter++;
+        if (st) {
+            st->assigned += 1.0;
+            int truth = cf->quad_truth[q];
+            if (truth == g) {
+                for (int k = 0; k < 4; k++)
+                    if (cf->qvalid[q][k] && cf->quad_ctruth[q][k] != pord[g][(k + m_shift[q]) & 3]) {
+                        st->wrong_corner += 1.0;
+#ifdef EKF_DEBUG2
+                        printf("WRONGCORNER nv=%d det_order=%d%d%d%d pred_order=%d%d%d%d shift=%d valid=%d%d%d%d\n  det uv:",
+                            cf->qvalid[q][0]+cf->qvalid[q][1]+cf->qvalid[q][2]+cf->qvalid[q][3],
+                            cf->quad_ctruth[q][0], cf->quad_ctruth[q][1], cf->quad_ctruth[q][2], cf->quad_ctruth[q][3],
+                            pord[g][0], pord[g][1], pord[g][2], pord[g][3], m_shift[q],
+                            cf->qvalid[q][0], cf->qvalid[q][1], cf->qvalid[q][2], cf->qvalid[q][3]);
+                        for (int kk = 0; kk < 4; kk++) printf(" (%.2f,%.2f)", cf->quad[q][2*kk], cf->quad[q][2*kk+1]);
+                        printf("\n  pred uv:");
+                        for (int kk = 0; kk < 4; kk++) printf(" (%.2f,%.2f)", pu[g][kk], pv[g][kk]);
+                        printf("\n");
+#endif
+                        break;
+                    }
+                st->correct += 1.0;
+            }
+            else if (truth >= 0) st->wrong_gate += 1.0;
+            else st->clutter += 1.0;
+        }
+    }
+    for (int q = 0; q < cf->nquads; q++)
+        if (cf->quad_truth[q] >= 0) e->diag.outcome[qout[q]]++;
+    // Lock-out recovery: solid outlines (3+ corners, passed size checks) that fit NO gate while
+    // nothing at all gets fused means the filter is wrong and overconfident. Admit it: grow
+    // position/velocity uncertainty each such frame so the real gates can pull it back.
+    int solid_unfit = 0;
+    for (int q = 0; q < cf->nquads; q++) {
+        int nvq = cf->qvalid[q][0] + cf->qvalid[q][1] + cf->qvalid[q][2] + cf->qvalid[q][3];
+        if (qout[q] == EKF_Q_NO_FIT && nvq >= 3) solid_unfit++;
+    }
+    if (used == 0 && solid_unfit > 0) e->lockout_frames++;
+    else if (used > 0) e->lockout_frames = 0;
+    if (EKF_LOCKOUT_FRAMES > 0 && e->lockout_frames >= EKF_LOCKOUT_FRAMES) {
+        float qp = EKF_LOCKOUT_INFL * EKF_LOCKOUT_INFL, qv = 4.0f * qp;
+        for (int c = 0; c < 3; c++) {
+            e->P[c][c] = fminf(e->P[c][c] + qp, 4.0f);
+            e->P[c + 3][c + 3] = fminf(e->P[c + 3][c + 3] + qv, 4.0f);
+        }
+    }
+    if (used > 0) { ekf_apply_dx(e, dx_tot); e->blind_steps = 0; }
+    else {
+        e->blind_steps++;
+        if (EKF_RELOC_BLIND > 0 && e->blind_steps > EKF_RELOC_BLIND)
+            e->diag.reloc = ekf_try_relocalize(e, gates, num_gates, cam_pitch_nom_rad, cf, hidx);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Consensus (RANSAC-style) quad update. Every plausible association of an outline to a gate
+// proposes a state correction; the "no correction" proposal is always included. Each proposal
+// is scored by how many corners of ALL outlines in the frame it explains (each gate used once,
+// floor-reflection decoys explain outlines but earn no support). The best-supported proposal
+// wins (ties -> smaller correction). A large correction additionally needs >= 2 distinct
+// gates in its support, or the same gate proposing it consistently over EKF_CONFIRM_FRAMES.
+// Then all inliers of the winner are fused. No ambiguity test: consensus decides.
+// ---------------------------------------------------------------------------------------
+#ifndef EKF_RANSAC_CAND_PER_Q
+#define EKF_RANSAC_CAND_PER_Q 3
+#endif
+#ifndef EKF_RANSAC_GEN_NV
+#define EKF_RANSAC_GEN_NV 3
+#endif
+#ifndef EKF_RANSAC_CONFIRM
+#define EKF_RANSAC_CONFIRM 3
+#endif
+#ifndef EKF_INLIER_STD
+#define EKF_INLIER_STD 0.055f
+#endif
+#define EKF_MAX_HYP (1 + EKF_MAX_QUADS * EKF_RANSAC_CAND_PER_Q)
+
+typedef struct { int ok; float u[4], v[4]; Vec3 w[4]; } EkfPredOutline;
+
+// Predict image-ordered outlines of all gates (and their floor reflections) from a state.
+static inline void ekf_predict_outlines(const Target* gates, int ng, float px, float py, float pz,
+        float yb, float r_old, float p_old, float yaw_raw_old, float sp, float cp,
+        EkfPredOutline* out) {
+    for (int hg = 0; hg < 2 * ng; hg++) {
+        out[hg].ok = 0;
+        Vec3 corners[4];
+        ekf_gate_corners(&gates[hg % ng], corners);
+        if (hg >= ng) for (int k = 0; k < 4; k++) corners[k].z = -corners[k].z;
+        float uv[8];
+        int ok = 1;
+        for (int k = 0; k < 4 && ok; k++) {
+            float h[2][EKF_DIM];
+            ok = ekf_corner_model(px, py, pz, yb, r_old, p_old, yaw_raw_old, sp, cp, corners[k],
+                &uv[2 * k], &uv[2 * k + 1], h);
+        }
+        if (!ok) continue;
+        float uc = 0.25f * (uv[0] + uv[2] + uv[4] + uv[6]), vc = 0.25f * (uv[1] + uv[3] + uv[5] + uv[7]);
+        if (fabsf(uc) > 2.0f || fabsf(vc) > 2.0f) continue;
+        int ord[4];
+        ekf_image_order(uv, ord);
+        for (int k = 0; k < 4; k++) {
+            out[hg].u[k] = uv[2 * ord[k]];
+            out[hg].v[k] = uv[2 * ord[k] + 1];
+            out[hg].w[k] = corners[ord[k]];
+        }
+        out[hg].ok = 1;
+    }
+}
+
+static inline float ekf_outline_cost(const EkfCamFrame* cf, int q, const EkfPredOutline* po, int sh,
+        float inv_var) {
+    float cost = 0.0f;
+    for (int k = 0; k < 4; k++) {
+        if (!cf->qvalid[q][k]) continue;
+        int j = (k + sh) & 3;
+        float du = cf->quad[q][2 * k] - po->u[j], dv = cf->quad[q][2 * k + 1] - po->v[j];
+        cost += (du * du + dv * dv) * inv_var;
+    }
+    return cost;
+}
+
+// Inliers of a state: greedy best (gate, shift) per outline under a fixed noise model.
+// Returns support (sum of valid corners of inlier outlines on REAL gates) and #distinct gates.
+static inline int ekf_consensus(const EkfCamFrame* cf, const int* usable, const int* nvq, int ng,
+        const EkfPredOutline* po, float inv_var, int* in_gate, int* in_shift, int* ngates_out) {
+    int nq = cf->nquads;
+    float best_c[EKF_MAX_QUADS];
+    for (int q = 0; q < nq; q++) {
+        in_gate[q] = -1;
+        best_c[q] = 1e30f;
+        if (!usable[q]) continue;
+        int qc = cf->quad_color[q];
+        for (int hg = 0; hg < 2 * ng; hg++) {
+            if (!po[hg].ok) continue;
+            if (qc >= 0 && hg % ng != qc) continue;
+            for (int sh = 0; sh < 4; sh++) {
+                float c = ekf_outline_cost(cf, q, &po[hg], sh, inv_var);
+                if (c < best_c[q]) { best_c[q] = c; in_gate[q] = hg; in_shift[q] = sh; }
+            }
+        }
+        if (in_gate[q] >= 0 && best_c[q] > ekf_chi2_99(2 * nvq[q])) in_gate[q] = -1;
+    }
+    // one outline per gate (keep the best fitting)
+    int support = 0, ngates = 0;
+    for (int q = 0; q < nq; q++) {
+        int g = in_gate[q];
+        if (g < 0) continue;
+        for (int q2 = 0; q2 < nq; q2++)
+            if (q2 != q && in_gate[q2] == g && best_c[q2] < best_c[q]) { in_gate[q] = -1; break; }
+    }
+    for (int q = 0; q < nq; q++) {
+        int g = in_gate[q];
+        if (g < 0) continue;
+        if (g >= ng) { in_gate[q] = -2; continue; } // explained as a reflection: no support
+        support += nvq[q];
+        ngates++;
+    }
+    *ngates_out = ngates;
+    return support;
+}
+
+static inline void ekf_update_cam_ransac(FpvEkf* e, const Target* gates, int num_gates,
+        float cam_pitch_nom_rad, int obs_latency_true, int obs_latency_nom, EkfAssocStats* st) {
+    int cidx = (e->ring_head - obs_latency_true + DRONE_HIST) % DRONE_HIST;
+    const EkfCamFrame* cf = &e->cam_ring[cidx];
+    memset(&e->diag, 0, sizeof(e->diag));
+    e->diag.frame = cf->has_frame;
+    e->diag.true_fit_ratio = -1.0f;
+    for (int q = 0; q < cf->nquads; q++) e->diag.true_avail += cf->quad_truth[q] >= 0;
+    if (cf->nquads <= 0) { e->blind_steps++; return; }
+    int hidx = (e->ring_head - obs_latency_nom + DRONE_HIST) % DRONE_HIST;
+    float r_old = e->rpy_hist[hidx][0], p_old = e->rpy_hist[hidx][1], yaw_raw_old = e->rpy_hist[hidx][2];
+    float cp = cosf(cam_pitch_nom_rad), sp = sinf(cam_pitch_nom_rad);
+    const float R_var = EKF_QUAD_R_STD * EKF_QUAD_R_STD;
+    const float inv_in = 1.0f / (EKF_INLIER_STD * EKF_INLIER_STD);
+    const float* xh = e->x_hist[hidx];
+    enum { MG = EKF_MAX_ASSOC_CORNERS / 4 };
+    int ng = num_gates < MG / 2 ? num_gates : MG / 2;
+    int nq = cf->nquads;
+    int lost = e->blind_steps > 15 || e->lockout_frames >= 2;
+    float lost_mult = lost ? EKF_LOST_CHI2_MULT : 1.0f;
+
+    // usable outlines
+    int usable[EKF_MAX_QUADS], nvq[EKF_MAX_QUADS], qout[EKF_MAX_QUADS];
+    for (int q = 0; q < nq; q++) {
+        qout[q] = EKF_Q_NONE;
+        int nv = cf->qvalid[q][0] + cf->qvalid[q][1] + cf->qvalid[q][2] + cf->qvalid[q][3];
+        nvq[q] = nv;
+        usable[q] = 0;
+        if (nv < EKF_QUAD_MIN_NV) { qout[q] = EKF_Q_FEW_CORNERS; continue; }
+        float ext = 0.0f, dmin = 1e9f;
+        for (int a = 0; a < 4; a++)
+            for (int b = a + 1; b < 4; b++) {
+                if (!cf->qvalid[q][a] || !cf->qvalid[q][b]) continue;
+                float du = cf->quad[q][2 * a] - cf->quad[q][2 * b], dv = cf->quad[q][2 * a + 1] - cf->quad[q][2 * b + 1];
+                float dd = sqrtf(du * du + dv * dv);
+                ext = fmaxf(ext, dd);
+                dmin = fminf(dmin, dd);
+            }
+        if (ext < EKF_QUAD_MIN_EXTENT || dmin < EKF_QUAD_MIN_SIDE) { qout[q] = EKF_Q_TOO_SMALL; continue; }
+        usable[q] = 1;
+    }
+
+    // 1. Candidate associations from the prior (P-aware gate, widened when lost).
+    EkfPredOutline po0[MG];
+    ekf_predict_outlines(gates, ng, xh[0], xh[1], xh[2], xh[6], r_old, p_old, yaw_raw_old, sp, cp, po0);
+    // per-gate innovation variance (average over corners) for the candidate gate
+    float sgate[MG];
+    for (int hg = 0; hg < 2 * ng; hg++) {
+        sgate[hg] = R_var;
+        if (!po0[hg].ok) continue;
+        float acc = 0.0f;
+        for (int k = 0; k < 4; k++) {
+            float u, v, h[2][EKF_DIM];
+            if (ekf_corner_model(xh[0], xh[1], xh[2], xh[6], r_old, p_old, yaw_raw_old, sp, cp,
+                    po0[hg].w[k], &u, &v, h))
+                acc += 0.5f * (ekf_innov_var(e, h[0], R_var) + ekf_innov_var(e, h[1], R_var));
+        }
+        sgate[hg] = 0.25f * acc;
+    }
+    int hq[EKF_MAX_HYP], hgate[EKF_MAX_HYP], hsh[EKF_MAX_HYP];
+    int nh = 1; // hypothesis 0 = no correction
+    hq[0] = -1; hgate[0] = -1; hsh[0] = 0;
+    for (int q = 0; q < nq; q++) {
+        if (!usable[q] || nvq[q] < EKF_RANSAC_GEN_NV) continue; // fragments only support, never propose
+        float cbest[EKF_RANSAC_CAND_PER_Q];
+        int cg[EKF_RANSAC_CAND_PER_Q], cs[EKF_RANSAC_CAND_PER_Q], nc = 0;
+        int qc = cf->quad_color[q];
+        for (int g = 0; g < ng; g++) {
+            if (!po0[g].ok) continue;
+            if (qc >= 0 && g != qc) continue;
+            float bs = 1e30f;
+            int bsh = 0;
+            for (int sh = 0; sh < 4; sh++) {
+                float c = ekf_outline_cost(cf, q, &po0[g], sh, 1.0f / sgate[g]);
+                if (c < bs) { bs = c; bsh = sh; }
+            }
+            if (cf->quad_truth[q] == g) {
+                float ratio = bs / (lost_mult * ekf_chi2_99(2 * nvq[q]));
+                if (ratio > 1.0f && (e->diag.true_fit_ratio < 0.0f || ratio < e->diag.true_fit_ratio))
+                    e->diag.true_fit_ratio = ratio;
+            }
+            if (bs > lost_mult * ekf_chi2_99(2 * nvq[q])) continue;
+            // insert into top-K
+            int pos = nc < EKF_RANSAC_CAND_PER_Q ? nc++ : EKF_RANSAC_CAND_PER_Q - 1;
+            if (pos == EKF_RANSAC_CAND_PER_Q - 1 && nc == EKF_RANSAC_CAND_PER_Q && bs >= cbest[pos]) continue;
+            cbest[pos] = bs; cg[pos] = g; cs[pos] = bsh;
+            while (pos > 0 && cbest[pos - 1] > cbest[pos]) {
+                float tc = cbest[pos]; cbest[pos] = cbest[pos - 1]; cbest[pos - 1] = tc;
+                int t = cg[pos]; cg[pos] = cg[pos - 1]; cg[pos - 1] = t;
+                t = cs[pos]; cs[pos] = cs[pos - 1]; cs[pos - 1] = t;
+                pos--;
+            }
+        }
+        for (int c = 0; c < nc && nh < EKF_MAX_HYP; c++) { hq[nh] = q; hgate[nh] = cg[c]; hsh[nh] = cs[c]; nh++; }
+    }
+
+    // 2. Each hypothesis' correction (standalone fusion of its generating outline) and consensus.
+    float hdx[EKF_MAX_HYP][EKF_DIM];
+    int hsup[EKF_MAX_HYP], hng[EKF_MAX_HYP];
+    int best = 0;
+    float best_mag = 0.0f;
+    static __thread int in_gate_h[EKF_MAX_HYP][EKF_MAX_QUADS], in_shift_h[EKF_MAX_HYP][EKF_MAX_QUADS];
+    for (int h = 0; h < nh; h++) {
+        memset(hdx[h], 0, sizeof(hdx[h]));
+        if (h > 0) {
+            float Pl[EKF_DIM][EKF_DIM];
+            memcpy(Pl, e->P, sizeof(Pl));
+            if (!ekf_fuse_quad(Pl, hdx[h], xh, r_old, p_old, yaw_raw_old, sp, cp, cf->quad[hq[h]],
+                    cf->qvalid[hq[h]], hsh[h], po0[hgate[h]].w, R_var, 1e9f)) { hsup[h] = -1; hng[h] = 0; continue; }
+        }
+        EkfPredOutline po[MG];
+        ekf_predict_outlines(gates, ng, xh[0] + hdx[h][0], xh[1] + hdx[h][1], xh[2] + hdx[h][2],
+            xh[6] + hdx[h][6], r_old, p_old, yaw_raw_old, sp, cp, po);
+        hsup[h] = ekf_consensus(cf, usable, nvq, ng, po, inv_in, in_gate_h[h], in_shift_h[h], &hng[h]);
+        // the generating outline must be an inlier of its own hypothesis
+        if (h > 0 && in_gate_h[h][hq[h]] != hgate[h]) { hsup[h] = -1; continue; }
+        float mag = sqrtf(hdx[h][0] * hdx[h][0] + hdx[h][1] * hdx[h][1] + hdx[h][2] * hdx[h][2]);
+        if (hsup[h] > hsup[best] || (hsup[h] == hsup[best] && mag < best_mag)) { best = h; best_mag = mag; }
+    }
+
+    // 3. Decision: big corrections need >= 2 agreeing gates or temporal confirmation.
+    for (int g = 0; g < 16; g++) if (++e->cand_age[g] > EKF_CAND_MAXAGE) e->cand_cnt[g] = 0;
+    int accept = hsup[best] > 0;
+    if (accept && best > 0) {
+        int big = lost || best_mag > EKF_TRUST_DX;
+        if (big && hng[best] < 2) {
+            int g = hgate[best];
+            float dd = 0.0f;
+            for (int c = 0; c < 3; c++) dd += (hdx[best][c] - e->cand_dx[g][c]) * (hdx[best][c] - e->cand_dx[g][c]);
+            if (e->cand_cnt[g] > 0 && sqrtf(dd) < EKF_AGREE_DX) e->cand_cnt[g]++;
+            else e->cand_cnt[g] = 1;
+            for (int c = 0; c < 3; c++) e->cand_dx[g][c] = hdx[best][c];
+            e->cand_age[g] = 0;
+            accept = e->cand_cnt[g] >= EKF_RANSAC_CONFIRM;
+        }
+    }
+
+    // 4. Fuse the winner's inliers.
+    float dx_tot[EKF_DIM] = {0};
+    int used = 0;
+    for (int q = 0; q < nq; q++) {
+        if (!usable[q]) continue;
+        int g = in_gate_h[best][q];
+        if (g == -2) { qout[q] = EKF_Q_DECOY; continue; }
+        if (g < 0) { qout[q] = EKF_Q_NO_FIT; continue; }
+        if (!accept) { qout[q] = EKF_Q_UNCONFIRMED; continue; }
+    }
+    if (accept) {
+        // fuse inliers best-supported-first: generating outline first
+        int order[EKF_MAX_QUADS], no = 0;
+        if (best > 0) order[no++] = hq[best];
+        for (int q = 0; q < nq; q++)
+            if (usable[q] && in_gate_h[best][q] >= 0 && (best == 0 || q != hq[best])) order[no++] = q;
+        for (int a = 0; a < no; a++) {
+            int q = order[a], g = in_gate_h[best][q];
+            // shift relative to the prior prediction ordering (same gate geometry)
+            int fz = ekf_fuse_quad(e->P, dx_tot, xh, r_old, p_old, yaw_raw_old, sp, cp, cf->quad[q],
+                cf->qvalid[q], in_shift_h[best][q], po0[g].w, R_var, lost ? 25.0f : EKF_SCALAR_CHI2);
+            if (!fz) { qout[q] = EKF_Q_SCALAR; continue; }
+            used++;
+            if (cf->quad_truth[q] == g) qout[q] = EKF_Q_FUSED_OK;
+            else if (cf->quad_truth[q] >= 0) qout[q] = EKF_Q_FUSED_WRONG;
+            else e->diag.fused_clutter++;
+            if (st) {
+                st->assigned += 1.0;
+                if (cf->quad_truth[q] == g) st->correct += 1.0;
+                else if (cf->quad_truth[q] >= 0) st->wrong_gate += 1.0;
+                else st->clutter += 1.0;
+            }
+        }
+    }
+    if (st) for (int q = 0; q < nq; q++) { st->pts += 1.0; if (cf->quad_truth[q] >= 0) st->true_pts += 1.0; }
+    for (int q = 0; q < nq; q++) if (cf->quad_truth[q] >= 0) e->diag.outcome[qout[q]]++;
+
+    int solid_unfit = 0;
+    for (int q = 0; q < nq; q++) if (qout[q] == EKF_Q_NO_FIT && nvq[q] >= 3) solid_unfit++;
+    if (used == 0 && solid_unfit > 0) e->lockout_frames++;
+    else if (used > 0) e->lockout_frames = 0;
+    if (EKF_LOCKOUT_FRAMES > 0 && e->lockout_frames >= EKF_LOCKOUT_FRAMES) {
+        float qp = EKF_LOCKOUT_INFL * EKF_LOCKOUT_INFL, qv = 4.0f * qp;
+        for (int c = 0; c < 3; c++) {
+            e->P[c][c] = fminf(e->P[c][c] + qp, 4.0f);
+            e->P[c + 3][c + 3] = fminf(e->P[c + 3][c + 3] + qv, 4.0f);
+        }
+    }
+    if (used > 0) { ekf_apply_dx(e, dx_tot); e->blind_steps = 0; }
+    else e->blind_steps++;
 }

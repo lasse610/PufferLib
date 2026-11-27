@@ -188,6 +188,26 @@ struct Env {
     int* fpv_last_frame;      // [num_agents] last sampled camera frame index
     float* fpv_cam_obs;       // [num_agents * 14] held camera features between frames
     FpvEkf* ekf;              // [num_agents] visual-inertial EKF (obs_mode == 2)
+    // Realistic gate detector for the EKF (obs_mode == 2). fpv_det_mode 0 = labeled corners
+    // of the next gates (default, legacy); 1 = unlabeled corner points of ALL gates in view
+    // (either side), with per-corner misses, clutter false positives and floor reflections;
+    // the EKF must associate them to the gate map itself.
+    int fpv_det_mode;
+    float fpv_corner_drop;    // per-corner miss probability (mode 1)
+    float fpv_fp_rate;        // mean clutter false-positive points per frame (Poisson, mode 1)
+    float fpv_reflect_prob;   // per-gate per-frame chance its floor reflection is detected (mode 1)
+    float fpv_min_gate_size;  // min apparent gate width in normalized u units to detect (mode 1)
+    float fpv_max_oblique_deg; // mode 2: gates viewed more edge-on than this are not detected
+    int fpv_color_gates;      // mode 2: gates carry unique RGB colors, top bar != bottom bar
+    float fpv_color_err;      // prob. a gate outline's color is misread as another gate's
+    float fpv_reflect_reject; // prob. the flipped color order of a reflection is recognized
+    // Static clutter (mode 2): bright square-ish things fixed in the room for the whole track:
+    // windows/screens on walls, lamps in the room, and adversarial gate-sized "fake gates".
+    int fpv_static_clutter;   // wall + interior objects per track
+    int fpv_fake_gates;       // gate-sized bright squares per track (worst case)
+    int fpv_n_clutter;
+    Target fpv_clutter[32];
+    EkfAssocStats assoc_stats;
 };
 
 // Task sampling fractions (set in puf_init for puf_log episode_frac keys)
@@ -521,6 +541,178 @@ static void compute_fpv_observations(DroneEnv* env) {
     }
 }
 
+// Normalized pixel of a world point in the drone's true onboard camera. Returns 0 if the
+// point is behind the camera.
+static inline int fpv_project_point(const Drone* d, Quat q_inv, float cp, float sp, Vec3 p,
+        float* u, float* v, float* cz_out) {
+    Vec3 b = quat_rotate(q_inv, sub3(p, d->state.pos));
+    float cz = b.x * cp + b.z * sp;
+    if (cz <= 0.08f) return 0;
+    *u = (-b.y / cz) / EKF_TAN_HFOV2;
+    *v = ((b.x * sp - b.z * cp) / cz) / EKF_TAN_VFOV2;
+    *cz_out = cz;
+    return 1;
+}
+
+static inline int fpv_poisson(float lambda, unsigned int* rng) {
+    if (lambda <= 0.0f) return 0;
+    float L = expf(-lambda), p = 1.0f;
+    int k = 0;
+    do { k++; p *= rndf(0.0f, 1.0f, rng); } while (p > L && k < 64);
+    return k - 1;
+}
+
+// Unlabeled detector: bright corner points of every gate in view (LED gates glow from both
+// sides), floor reflections (mirror through z = 0) and random clutter, with no identities.
+static void fpv_detect_points(DroneEnv* env, const Drone* d, float cam_pitch_rad,
+        const Target* gates, int num_gates, EkfCamFrame* cf) {
+    cf->npts = 0;
+    if (env->fpv_drop_prob > 0.0f && rndf(0.0f, 1.0f, &env->rng) < env->fpv_drop_prob) return;
+    Quat q_inv = quat_inverse(d->state.quat);
+    float cp = cosf(cam_pitch_rad), sp = sinf(cam_pitch_rad);
+    for (int g = 0; g < num_gates; g++) {
+        float uc, vc, czc;
+        if (!fpv_project_point(d, q_inv, cp, sp, gates[g].pos, &uc, &vc, &czc)) continue;
+        if (2.0f * gates[g].radius / (czc * EKF_TAN_HFOV2) < env->fpv_min_gate_size) continue;
+        Vec3 corners[4];
+        ekf_gate_corners(&gates[g], corners);
+        int reflect = env->fpv_reflect_prob > 0.0f && rndf(0.0f, 1.0f, &env->rng) < env->fpv_reflect_prob;
+        for (int pass = 0; pass < 1 + reflect; pass++) {
+            for (int k = 0; k < 4 && cf->npts < EKF_MAX_PTS; k++) {
+                Vec3 c = corners[k];
+                if (pass == 1) c.z = -c.z;
+                float u, v, cz;
+                if (!fpv_project_point(d, q_inv, cp, sp, c, &u, &v, &cz)) continue;
+                if (fabsf(u) > 1.0f || fabsf(v) > 1.0f) continue;
+                if (env->fpv_corner_drop > 0.0f && rndf(0.0f, 1.0f, &env->rng) < env->fpv_corner_drop) continue;
+                int n = cf->npts++;
+                cf->pts[n][0] = u + env->fpv_corner_noise * rndn(&env->rng);
+                cf->pts[n][1] = v + env->fpv_corner_noise * rndn(&env->rng);
+                cf->pt_truth[n] = pass == 0 ? 4 * g + k : -2;
+            }
+        }
+    }
+    int nfp = fpv_poisson(env->fpv_fp_rate, &env->rng);
+    for (int f = 0; f < nfp && cf->npts < EKF_MAX_PTS; f++) {
+        int n = cf->npts++;
+        cf->pts[n][0] = rndf(-1.0f, 1.0f, &env->rng);
+        cf->pts[n][1] = rndf(-1.0f, 1.0f, &env->rng);
+        cf->pt_truth[n] = -1;
+    }
+}
+
+// Quad detector: one outline per gate in view (front or back) with clipped/missed corners,
+// gate-shaped floor reflections, and rectangular clutter (windows, screens, door frames).
+static void fpv_detect_quads(DroneEnv* env, const Drone* d, float cam_pitch_rad,
+        const Target* gates, int num_gates, EkfCamFrame* cf) {
+    cf->nquads = 0;
+    if (env->fpv_drop_prob > 0.0f && rndf(0.0f, 1.0f, &env->rng) < env->fpv_drop_prob) return;
+    Quat q_inv = quat_inverse(d->state.quat);
+    float cp = cosf(cam_pitch_rad), sp = sinf(cam_pitch_rad);
+    for (int g = 0; g < num_gates; g++) {
+        float uc, vc, czc;
+        if (!fpv_project_point(d, q_inv, cp, sp, gates[g].pos, &uc, &vc, &czc)) continue;
+        if (2.0f * gates[g].radius / (czc * EKF_TAN_HFOV2) < env->fpv_min_gate_size) continue;
+        if (env->fpv_max_oblique_deg < 89.0f) {
+            Vec3 los = sub3(gates[g].pos, d->state.pos);
+            float c = fabsf(dot3(los, gates[g].normal)) / fmaxf(norm3(los), 1e-3f);
+            if (c < cosf(env->fpv_max_oblique_deg * ((float)M_PI / 180.0f))) continue;
+        }
+        Vec3 corners[4];
+        ekf_gate_corners(&gates[g], corners);
+        int reflect = env->fpv_reflect_prob > 0.0f && rndf(0.0f, 1.0f, &env->rng) < env->fpv_reflect_prob;
+        for (int pass = 0; pass < 1 + reflect && cf->nquads < EKF_MAX_QUADS; pass++) {
+            float uv[8];
+            int ok = 1;
+            for (int k = 0; k < 4 && ok; k++) {
+                Vec3 c = corners[k];
+                if (pass == 1) c.z = -c.z;
+                float cz;
+                ok = fpv_project_point(d, q_inv, cp, sp, c, &uv[2 * k], &uv[2 * k + 1], &cz);
+            }
+            if (!ok) continue; // outline crosses behind the camera: not a closed contour
+            int ord[4], nv = 0, n = cf->nquads;
+            ekf_image_order(uv, ord);
+            for (int k = 0; k < 4; k++) {
+                float u = uv[2 * ord[k]], v = uv[2 * ord[k] + 1];
+                int valid = fabsf(u) <= 1.0f && fabsf(v) <= 1.0f;
+                if (valid && env->fpv_corner_drop > 0.0f && rndf(0.0f, 1.0f, &env->rng) < env->fpv_corner_drop) valid = 0;
+                cf->quad[n][2 * k] = u + env->fpv_corner_noise * rndn(&env->rng);
+                cf->quad[n][2 * k + 1] = v + env->fpv_corner_noise * rndn(&env->rng);
+                cf->qvalid[n][k] = valid;
+                cf->quad_ctruth[n][k] = ord[k];
+                nv += valid;
+            }
+            if (nv < 2) continue;
+            cf->quad_truth[n] = pass == 0 ? g : -2;
+            cf->quad_color[n] = -1;
+            if (env->fpv_color_gates) {
+                if (pass == 1 && rndf(0.0f, 1.0f, &env->rng) < env->fpv_reflect_reject) continue;
+                int col = g;
+                if (env->fpv_color_err > 0.0f && rndf(0.0f, 1.0f, &env->rng) < env->fpv_color_err)
+                    col = (g + 1 + (int)(rand_r(&env->rng) % (unsigned)(num_gates - 1))) % num_gates;
+                cf->quad_color[n] = col;
+            }
+            cf->nquads++;
+        }
+    }
+    for (int o = 0; o < env->fpv_n_clutter && cf->nquads < EKF_MAX_QUADS; o++) {
+        const Target* ob = &env->fpv_clutter[o];
+        float uc, vc, czc;
+        if (!fpv_project_point(d, q_inv, cp, sp, ob->pos, &uc, &vc, &czc)) continue;
+        if (2.0f * ob->radius / (czc * EKF_TAN_HFOV2) < env->fpv_min_gate_size) continue;
+        Vec3 corners[4];
+        ekf_gate_corners(ob, corners);
+        float uv[8];
+        int ok = 1;
+        for (int k = 0; k < 4 && ok; k++) {
+            float cz;
+            ok = fpv_project_point(d, q_inv, cp, sp, corners[k], &uv[2 * k], &uv[2 * k + 1], &cz);
+        }
+        if (!ok) continue;
+        int ord[4], nv = 0, n = cf->nquads;
+        ekf_image_order(uv, ord);
+        for (int k = 0; k < 4; k++) {
+            float u = uv[2 * ord[k]], v = uv[2 * ord[k] + 1];
+            int valid = fabsf(u) <= 1.0f && fabsf(v) <= 1.0f;
+            if (valid && env->fpv_corner_drop > 0.0f && rndf(0.0f, 1.0f, &env->rng) < env->fpv_corner_drop) valid = 0;
+            cf->quad[n][2 * k] = u + env->fpv_corner_noise * rndn(&env->rng);
+            cf->quad[n][2 * k + 1] = v + env->fpv_corner_noise * rndn(&env->rng);
+            cf->qvalid[n][k] = valid;
+            cf->quad_ctruth[n][k] = -1;
+            nv += valid;
+        }
+        if (nv < 2) continue;
+        cf->quad_truth[n] = -1;
+        cf->quad_color[n] = -1;
+        if (env->fpv_color_gates) {
+            if (rndf(0.0f, 1.0f, &env->rng) >= 0.2f) continue; // not gate-colored: filtered
+            cf->quad_color[n] = (int)(rand_r(&env->rng) % (unsigned)num_gates);
+        }
+        cf->nquads++;
+    }
+    int nfp = fpv_poisson(env->fpv_fp_rate, &env->rng);
+    for (int f = 0; f < nfp && cf->nquads < EKF_MAX_QUADS; f++) {
+        int n = cf->nquads++;
+        float cu = rndf(-1.0f, 1.0f, &env->rng), cv = rndf(-1.0f, 1.0f, &env->rng);
+        float hw = rndf(0.03f, 0.35f, &env->rng), hh = hw * rndf(0.6f, 1.6f, &env->rng) * (EKF_TAN_HFOV2 / EKF_TAN_VFOV2);
+        float rot = rndf(-0.4f, 0.4f, &env->rng), cr = cosf(rot), sr = sinf(rot);
+        const float sx[4] = {-1, 1, 1, -1}, sy[4] = {-1, -1, 1, 1};
+        for (int k = 0; k < 4; k++) {
+            float u = cu + cr * sx[k] * hw - sr * sy[k] * hh;
+            float v = cv + sr * sx[k] * hw + cr * sy[k] * hh;
+            cf->quad[n][2 * k] = u;
+            cf->quad[n][2 * k + 1] = v;
+            cf->qvalid[n][k] = fabsf(u) <= 1.0f && fabsf(v) <= 1.0f;
+        }
+        cf->quad_truth[n] = -1;
+        // Clutter (lamps, windows) is mostly white/warm: only occasionally a gate color.
+        cf->quad_color[n] = env->fpv_color_gates && rndf(0.0f, 1.0f, &env->rng) < 0.2f
+            ? (int)(rand_r(&env->rng) % (unsigned)num_gates) : -1;
+        if (env->fpv_color_gates && cf->quad_color[n] < 0) cf->nquads--; // color filter drops it
+    }
+}
+
 static void compute_ekf_observations(DroneEnv* env) {
     const Target* gates = NULL;
     int num_gates = 0;
@@ -544,6 +736,9 @@ static void compute_ekf_observations(DroneEnv* env) {
             // 1. Capture 60 Hz onboard FPV corners of all visible gates into delayed cam_ring.
             EkfCamFrame* cf = &e->cam_ring[e->ring_head];
             cf->count = 0;
+            cf->npts = 0;
+            cf->nquads = 0;
+            cf->has_frame = 0;
             bool sample_cam = env->fpv_cam_hz <= 0.0f;
             if (!sample_cam) {
                 int fidx = (int)floorf(((float)d->episode_length + env->fpv_cam_phase[i]) *
@@ -553,7 +748,12 @@ static void compute_ekf_observations(DroneEnv* env) {
                     sample_cam = true;
                 }
             }
-            if (sample_cam && gates != NULL && num_gates > 0) {
+            cf->has_frame = sample_cam;
+            if (sample_cam && gates != NULL && num_gates > 0 && env->fpv_det_mode >= 2) {
+                fpv_detect_quads(env, d, env->fpv_cam_pitch_rad[i], gates, num_gates, cf);
+            } else if (sample_cam && gates != NULL && num_gates > 0 && env->fpv_det_mode == 1) {
+                fpv_detect_points(env, d, env->fpv_cam_pitch_rad[i], gates, num_gates, cf);
+            } else if (sample_cam && gates != NULL && num_gates > 0) {
                 const FpvRaceState* fs = (const FpvRaceState*)env->task_state;
                 int start_g = fs->gate_idx[i];
                 for (int k = 0; k < num_gates && cf->count < EKF_MAX_VIS_GATES; k++) {
@@ -579,8 +779,18 @@ static void compute_ekf_observations(DroneEnv* env) {
 
             // 3. Delayed direct-reprojection update from camera frame captured obs_latency ago.
             if (gates != NULL && num_gates > 0) {
-                ekf_update_cam(e, gates, num_gates, cam_pitch_nom_rad,
-                    env->obs_latency[i], obs_lat_nom);
+                if (env->fpv_det_mode == 3)
+                    ekf_update_cam_ransac(e, gates, num_gates, cam_pitch_nom_rad,
+                        env->obs_latency[i], obs_lat_nom, &env->assoc_stats);
+                else if (env->fpv_det_mode == 2)
+                    ekf_update_cam_quads(e, gates, num_gates, cam_pitch_nom_rad,
+                        env->obs_latency[i], obs_lat_nom, &env->assoc_stats);
+                else if (env->fpv_det_mode == 1)
+                    ekf_update_cam_unlabeled(e, gates, num_gates, cam_pitch_nom_rad,
+                        env->obs_latency[i], obs_lat_nom, &env->assoc_stats);
+                else
+                    ekf_update_cam(e, gates, num_gates, cam_pitch_nom_rad,
+                        env->obs_latency[i], obs_lat_nom);
             }
             e->ring_head = (e->ring_head + 1) % DRONE_HIST;
         } else if (env->fpv_cam_hz > 0.0f) {
@@ -1051,6 +1261,17 @@ void puf_init(Env* env, Dict* kwargs) {
     env->fpv_num_gates = (int)drone_kw(kwargs, "fpv_num_gates", 6.0f);
     env->fpv_gate_reward = drone_kw(kwargs, "fpv_gate_reward", 4.0f);
     env->fpv_horizon = (int)drone_kw(kwargs, "fpv_horizon", 1500.0f);
+    env->fpv_det_mode = (int)drone_kw(kwargs, "fpv_det_mode", 0.0f);
+    env->fpv_corner_drop = drone_kw(kwargs, "fpv_corner_drop", 0.0f);
+    env->fpv_fp_rate = drone_kw(kwargs, "fpv_fp_rate", 0.0f);
+    env->fpv_reflect_prob = drone_kw(kwargs, "fpv_reflect_prob", 0.0f);
+    env->fpv_min_gate_size = drone_kw(kwargs, "fpv_min_gate_size", 0.0f);
+    env->fpv_color_gates = (int)drone_kw(kwargs, "fpv_color_gates", 0.0f);
+    env->fpv_max_oblique_deg = drone_kw(kwargs, "fpv_max_oblique_deg", 90.0f);
+    env->fpv_static_clutter = (int)drone_kw(kwargs, "fpv_static_clutter", 0.0f);
+    env->fpv_fake_gates = (int)drone_kw(kwargs, "fpv_fake_gates", 0.0f);
+    env->fpv_color_err = drone_kw(kwargs, "fpv_color_err", 0.0f);
+    env->fpv_reflect_reject = drone_kw(kwargs, "fpv_reflect_reject", 0.0f);
 
     drone_fill_task_config(env);
 

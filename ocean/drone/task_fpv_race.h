@@ -156,6 +156,45 @@ static void fpv_race_env_reset(DroneEnv* env) {
         len = norm3(tang);
         s->gates[i].normal = scalmul3(tang, 1.0f / len);
     }
+
+    // Static clutter for the realistic detector (consumes RNG only when enabled).
+    env->fpv_n_clutter = 0;
+    int nwall = env->fpv_static_clutter - env->fpv_static_clutter / 2;
+    int nint = env->fpv_static_clutter / 2;
+    for (int o = 0; o < nwall + nint + env->fpv_fake_gates && env->fpv_n_clutter < 32; o++) {
+        Target t = (Target){0};
+        if (o < nwall) { // window / screen / lit picture on a wall, facing into the room
+            int wall = (int)(rand_r(rng) % 4u);
+            float hx = 0.5f * c->room_x, hy = 0.5f * c->room_y;
+            t.radius = rndf(0.15f, 0.6f, rng);
+            t.pos.z = rndf(0.4f, c->room_z - 0.3f, rng);
+            if (wall < 2) {
+                float sgn = wall == 0 ? 1.0f : -1.0f;
+                t.pos.x = sgn * (hx - 0.01f);
+                t.pos.y = rndf(-hy + 0.6f, hy - 0.6f, rng);
+                t.normal = (Vec3){-sgn, 0.0f, 0.0f};
+            } else {
+                float sgn = wall == 2 ? 1.0f : -1.0f;
+                t.pos.y = sgn * (hy - 0.01f);
+                t.pos.x = rndf(-hx + 0.6f, hx - 0.6f, rng);
+                t.normal = (Vec3){0.0f, -sgn, 0.0f};
+            }
+        } else { // lamp / appliance (o < nwall+nint) or adversarial fake gate, inside the room
+            int fake = o >= nwall + nint;
+            t.radius = fake ? c->gate_radius : rndf(0.08f, 0.30f, rng);
+            for (int tries = 0; tries < 20; tries++) {
+                t.pos = (Vec3){rndf(-0.5f * c->room_x + 0.4f, 0.5f * c->room_x - 0.4f, rng),
+                               rndf(-0.5f * c->room_y + 0.4f, 0.5f * c->room_y - 0.4f, rng),
+                               fake ? rndf(z_lo, z_hi, rng) : rndf(0.3f, c->room_z - 0.3f, rng)};
+                float dmin = 1e9f;
+                for (int i = 0; i < n; i++) dmin = fminf(dmin, norm3(sub3(t.pos, s->gates[i].pos)));
+                if (dmin > 1.0f) break;
+            }
+            float yaw = rndf(0.0f, 2.0f * (float)M_PI, rng);
+            t.normal = (Vec3){cosf(yaw), sinf(yaw), 0.0f};
+        }
+        env->fpv_clutter[env->fpv_n_clutter++] = t;
+    }
 }
 
 static inline Quat fpv_spawn_quat(float yaw, unsigned int* rng) {
