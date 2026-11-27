@@ -213,9 +213,26 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
     e->omega_est[0] += alpha_w * (wx_cmd - e->omega_est[0]);
     e->omega_est[1] += alpha_w * (wy_cmd - e->omega_est[1]);
     e->omega_est[2] += alpha_w * (wz_cmd - e->omega_est[2]);
-    e->rpy_cur[0] = clampf(e->rpy_cur[0] + e->omega_est[0] * dt, -1.45f, 1.45f);
-    e->rpy_cur[1] = clampf(e->rpy_cur[1] + e->omega_est[1] * dt, -1.45f, 1.45f);
-    e->rpy_cur[2] = ekf_wrap_pi(e->rpy_cur[2] + e->omega_est[2] * dt);
+#ifndef EKF_EULER_KINEMATICS
+#define EKF_EULER_KINEMATICS 1
+#endif
+    if (EKF_EULER_KINEMATICS) {
+        // Body rates (p, q, r) -> ZYX Euler-angle rates. Treating body rates as Euler rates is
+        // only valid near level; at 30-50 deg tilt with yaw rate it leaks yaw into roll/pitch.
+        float ph = e->rpy_cur[0], th = e->rpy_cur[1];
+        float sph = sinf(ph), cph = cosf(ph), cth = fmaxf(cosf(th), 0.15f), tth = sinf(th) / cth;
+        float p_ = e->omega_est[0], q_ = e->omega_est[1], r_ = e->omega_est[2];
+        float dph = p_ + (q_ * sph + r_ * cph) * tth;
+        float dth = q_ * cph - r_ * sph;
+        float dps = (q_ * sph + r_ * cph) / cth;
+        e->rpy_cur[0] = clampf(ph + dph * dt, -1.45f, 1.45f);
+        e->rpy_cur[1] = clampf(th + dth * dt, -1.45f, 1.45f);
+        e->rpy_cur[2] = ekf_wrap_pi(e->rpy_cur[2] + dps * dt);
+    } else {
+        e->rpy_cur[0] = clampf(e->rpy_cur[0] + e->omega_est[0] * dt, -1.45f, 1.45f);
+        e->rpy_cur[1] = clampf(e->rpy_cur[1] + e->omega_est[1] * dt, -1.45f, 1.45f);
+        e->rpy_cur[2] = ekf_wrap_pi(e->rpy_cur[2] + e->omega_est[2] * dt);
+    }
 
     // Fuse delayed CRSF ATTITUDE packet (arrives 2 ticks = 20 ms after FC sampled it).
     int csrc = (head - 2 + DRONE_HIST) % DRONE_HIST;

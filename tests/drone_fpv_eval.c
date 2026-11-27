@@ -38,7 +38,10 @@ typedef struct {
     double first_gate_t, first_gate_n; // time to first gate
     double later_pass, later_crash;    // gates passed / crashes after the first gate
     double first_crash;                // crashes before the first gate
+    double err_t[8], err_tn[8];        // EKF error by time since spawn (0-10-20-40-80-160-320-640+ ticks)
+    double ang_t[8];                   // EKF attitude (roll/pitch) error by time since spawn, deg
 } Stats;
+static int tbin(int len) { int b = 0, edge = 10; while (b < 7 && len >= edge) { b++; edge *= 2; } return b; }
 
 int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "usage: %s ckpt.bin [--tracks=N] [--env.k=v ...]\n", argv[0]); return 1; }
@@ -149,6 +152,13 @@ int main(int argc, char** argv) {
                     float err = norm3(sub3((Vec3){e->x[0], e->x[1], e->x[2]}, d->state.pos));
                     S.err_sum += err; S.err_n += 1.0;
                     if (err > emax[i]) emax[i] = err;
+                    {
+                        int b = tbin(d->episode_length);
+                        float tr, tp, ty;
+                        ekf_quat_to_rpy(d->state.quat, &tr, &tp, &ty);
+                        float da = sqrtf((e->rpy_cur[0] - tr) * (e->rpy_cur[0] - tr) + (e->rpy_cur[1] - tp) * (e->rpy_cur[1] - tp));
+                        S.err_t[b] += err; S.ang_t[b] += da * 57.2958f; S.err_tn[b] += 1.0;
+                    }
                     eprev[i] = err;
                 }
             }
@@ -174,6 +184,10 @@ int main(int argc, char** argv) {
     if (S.err_n > 0)
         printf("  EKF position error mean %.1f cm, episodes ever > 50 cm: %.1f%%\n",
             100 * S.err_sum / S.err_n, 100 * S.eps_err50 / E);
+    printf("  EKF error by time since spawn [ticks: pos cm / roll-pitch deg]:");
+    { const char* lab[8] = {"0-9", "10-19", "20-39", "40-79", "80-159", "160-319", "320-639", "640+"};
+      for (int b = 0; b < 8; b++) if (S.err_tn[b] > 0) printf("  %s: %.1f/%.1f", lab[b], 100 * S.err_t[b] / S.err_tn[b], S.ang_t[b] / S.err_tn[b]); }
+    printf("\n");
     printf("  gates-per-episode histogram:");
     for (int g = 0; g < 40; g++) if (S.gates_hist[g] > 0) printf(" %d:%.0f", g, S.gates_hist[g]);
     printf("\n");

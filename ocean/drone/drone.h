@@ -203,6 +203,7 @@ struct Env {
     float fpv_reflect_reject; // prob. the flipped color order of a reflection is recognized
     // Static clutter (mode 2): bright square-ish things fixed in the room for the whole track:
     // windows/screens on walls, lamps in the room, and adversarial gate-sized "fake gates".
+    int fpv_spawn_mode;       // 0 = legacy spawn, 1 = safe (no wall-clamped oblique starts)
     int fpv_obs_truth;        // ABLATION: bitmask of estimate parts replaced by truth in obs
     int fpv_static_clutter;   // wall + interior objects per track
     int fpv_fake_gates;       // gate-sized bright squares per track (worst case)
@@ -1287,6 +1288,7 @@ void puf_init(Env* env, Dict* kwargs) {
     env->fpv_max_oblique_deg = drone_kw(kwargs, "fpv_max_oblique_deg", 90.0f);
     env->fpv_static_clutter = (int)drone_kw(kwargs, "fpv_static_clutter", 0.0f);
     env->fpv_obs_truth = (int)drone_kw(kwargs, "fpv_obs_truth", 0.0f);
+    env->fpv_spawn_mode = (int)drone_kw(kwargs, "fpv_spawn_mode", 0.0f);
     env->fpv_fake_gates = (int)drone_kw(kwargs, "fpv_fake_gates", 0.0f);
     env->fpv_color_err = drone_kw(kwargs, "fpv_color_err", 0.0f);
     env->fpv_reflect_reject = drone_kw(kwargs, "fpv_reflect_reject", 0.0f);

@@ -213,11 +213,41 @@ static void fpv_race_reset(DroneEnv* env, Drone* agent, int idx) {
 
     int g = (int)(rand_r(rng) % (unsigned int)c->num_gates);
     const Target* gate = &s->gates[g];
-    float back = rndf(1.2f, 1.9f, rng);
-    Vec3 p = sub3(gate->pos, scalmul3(gate->normal, back));
-    p.x = clampf(p.x + rndf(-0.20f, 0.20f, rng), -0.5f * c->room_x + 0.35f, 0.5f * c->room_x - 0.35f);
-    p.y = clampf(p.y + rndf(-0.20f, 0.20f, rng), -0.5f * c->room_y + 0.35f, 0.5f * c->room_y - 0.35f);
-    p.z = clampf(p.z + rndf(-0.18f, 0.18f, rng), 0.35f, c->room_z - 0.35f);
+    Vec3 p;
+    if (env->fpv_spawn_mode == 1) {
+        // Safe spawn: a flyable racing situation. Try a straight-on approach in front of a
+        // random gate; reject spawns that would need clamping against a wall or sit close to
+        // another gate (a clamped spawn becomes an oblique, sometimes impossible approach).
+        // Fallback: on the line from the previous gate, as right after passing it.
+        int ok = 0;
+        for (int tries = 0; tries < 12 && !ok; tries++) {
+            g = (int)(rand_r(rng) % (unsigned int)c->num_gates);
+            gate = &s->gates[g];
+            float back = rndf(1.2f, 1.9f, rng);
+            p = sub3(gate->pos, scalmul3(gate->normal, back));
+            p.x += rndf(-0.15f, 0.15f, rng);
+            p.y += rndf(-0.15f, 0.15f, rng);
+            p.z += rndf(-0.12f, 0.12f, rng);
+            ok = fabsf(p.x) < 0.5f * c->room_x - 0.45f && fabsf(p.y) < 0.5f * c->room_y - 0.45f &&
+                 p.z > 0.45f && p.z < c->room_z - 0.45f;
+            for (int k = 0; k < c->num_gates && ok; k++)
+                if (k != g && norm3(sub3(p, s->gates[k].pos)) < 0.6f) ok = 0;
+        }
+        if (!ok) {
+            const Target* prev = &s->gates[(g - 1 + c->num_gates) % c->num_gates];
+            Vec3 a = add3(prev->pos, scalmul3(prev->normal, 0.4f));
+            p = add3(a, scalmul3(sub3(gate->pos, a), rndf(0.15f, 0.35f, rng)));
+        }
+        p.x = clampf(p.x, -0.5f * c->room_x + 0.35f, 0.5f * c->room_x - 0.35f);
+        p.y = clampf(p.y, -0.5f * c->room_y + 0.35f, 0.5f * c->room_y - 0.35f);
+        p.z = clampf(p.z, 0.35f, c->room_z - 0.35f);
+    } else {
+        float back = rndf(1.2f, 1.9f, rng);
+        p = sub3(gate->pos, scalmul3(gate->normal, back));
+        p.x = clampf(p.x + rndf(-0.20f, 0.20f, rng), -0.5f * c->room_x + 0.35f, 0.5f * c->room_x - 0.35f);
+        p.y = clampf(p.y + rndf(-0.20f, 0.20f, rng), -0.5f * c->room_y + 0.35f, 0.5f * c->room_y - 0.35f);
+        p.z = clampf(p.z + rndf(-0.18f, 0.18f, rng), 0.35f, c->room_z - 0.35f);
+    }
 
     Vec3 to_gate = sub3(gate->pos, p);
     float yaw = atan2f(to_gate.y, to_gate.x) + rndf(-0.30f, 0.30f, rng);
