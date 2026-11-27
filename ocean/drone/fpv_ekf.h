@@ -17,6 +17,9 @@
 
 #define EKF_DIM 8
 #define EKF_PITCH_LIM 1.50f // rad; ZYX Euler pitch kept off +-90 deg (roll wraps freely)
+#ifndef EKF_CRSF_GAIN
+#define EKF_CRSF_GAIN 0.65f // blend gain for delayed CRSF attitude packets
+#endif
 #ifndef EKF_DPOS_CLAMP
 #define EKF_DPOS_CLAMP 0.4f  // max position correction from one camera frame (m)
 #endif
@@ -111,6 +114,8 @@ typedef struct {
     float sh_rpm[4];
     float sh_ix, sh_iy, sh_iz, sh_pwx, sh_pwy, sh_pwz;
     float sh_fnom;           // last predicted specific thrust (diagnostics)
+    float sh_w[3];           // shadow body rates (rotational twin)
+    int crsf_age;            // ticks since the last CRSF attitude fusion (diagnostics)
     float cmd_model[4];      // expected applied command (latency-averaged, FC-smoothed); 0 at spawn
     float cand_dx[16][3];     // per-gate pending (unconfirmed) large correction
     int cand_cnt[16], cand_age[16];
@@ -196,6 +201,9 @@ static inline void ekf_reset(FpvEkf* e, const State* true_state, unsigned int* r
 }
 
 // Predict 1 step (ACTION_DT = 10 ms) using nominal physics + 25 Hz delayed CRSF attitude.
+#ifndef EKF_ROT_TWIN
+#define EKF_ROT_TWIN 0
+#endif
 #ifndef EKF_SHADOW_THRUST
 #define EKF_SHADOW_THRUST 1
 #endif
@@ -228,10 +236,52 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
         wx_cmd = cmd[1] * max_rate;
         wy_cmd = cmd[2] * max_rate;
     }
-    const float alpha_w = 0.28f; // ~30 ms rate loop rise time
-    e->omega_est[0] += alpha_w * (wx_cmd - e->omega_est[0]);
-    e->omega_est[1] += alpha_w * (wy_cmd - e->omega_est[1]);
-    e->omega_est[2] += alpha_w * (wz_cmd - e->omega_est[2]);
+    // Shadow actuator (nominal rate controller + mixer + motor lag [+ rigid-body rotation]).
+    float f_shadow = -1.0f;
+    if (EKF_SHADOW_THRUST && ccfg_nom != NULL && action_mode != 0) {
+        if (e->sh_rpm[0] < 0.0f) {
+            float hover = sqrtf(prof->mass * BASE_GRAVITY / (4.0f * ccfg_nom->k_thrust));
+            for (int m = 0; m < 4; m++) e->sh_rpm[m] = hover;
+            e->sh_ix = e->sh_iy = e->sh_iz = 0.0f;
+            e->sh_pwx = e->omega_est[0]; e->sh_pwy = e->omega_est[1]; e->sh_pwz = e->omega_est[2];
+            for (int k = 0; k < 3; k++) e->sh_w[k] = e->omega_est[k];
+        }
+        float a[4] = {cmd[0], wx_cmd / max_rate, wy_cmd / max_rate, wz_cmd / max_rate};
+        float tsum = 0.0f;
+        float inv_tau = 1.0f / fmaxf(prof->k_mot, 1e-4f);
+        for (int sub = 0; sub < ACTION_SUBSTEPS; sub++) {
+            float tgt[4];
+            const float* wm = EKF_ROT_TWIN ? e->sh_w : e->omega_est;
+            ctbr_motor_rpms(ccfg_nom, a, wm[0], wm[1], wm[2],
+                &e->sh_ix, &e->sh_iy, &e->sh_iz, &e->sh_pwx, &e->sh_pwy, &e->sh_pwz, tgt);
+            float th = 0.0f, T[4];
+            for (int m = 0; m < 4; m++) {
+                e->sh_rpm[m] += (tgt[m] - e->sh_rpm[m]) * fminf(1.0f, DT * inv_tau);
+                T[m] = ccfg_nom->k_thrust * e->sh_rpm[m] * e->sh_rpm[m];
+                th += T[m];
+            }
+            tsum += th;
+            if (EKF_ROT_TWIN) { // nominal rigid-body rotation (same equations as physics.h)
+                float af = prof->arm_len * 0.70710678f;
+                float w0 = e->sh_w[0], w1 = e->sh_w[1], w2 = e->sh_w[2];
+                float tx = af * ((T[2] + T[3]) - (T[0] + T[1])) - prof->k_ang_damp * w0 + (prof->iyy - prof->izz) * w1 * w2;
+                float ty = af * ((T[1] + T[2]) - (T[0] + T[3])) - prof->k_ang_damp * w1 + (prof->izz - prof->ixx) * w2 * w0;
+                float tz = prof->k_drag * (-T[0] + T[1] - T[2] + T[3]) - prof->k_ang_damp * w2 + (prof->ixx - prof->iyy) * w0 * w1;
+                e->sh_w[0] += DT * tx / prof->ixx;
+                e->sh_w[1] += DT * ty / prof->iyy;
+                e->sh_w[2] += DT * tz / prof->izz;
+            }
+        }
+        f_shadow = (tsum / (float)ACTION_SUBSTEPS) / prof->mass;
+    }
+    if (EKF_ROT_TWIN && f_shadow > 0.0f) {
+        for (int k = 0; k < 3; k++) e->omega_est[k] = e->sh_w[k];
+    } else {
+        const float alpha_w = 0.28f; // ~30 ms rate loop rise time
+        e->omega_est[0] += alpha_w * (wx_cmd - e->omega_est[0]);
+        e->omega_est[1] += alpha_w * (wy_cmd - e->omega_est[1]);
+        e->omega_est[2] += alpha_w * (wz_cmd - e->omega_est[2]);
+    }
 #ifndef EKF_EULER_KINEMATICS
 #define EKF_EULER_KINEMATICS 1
 #endif
@@ -257,19 +307,21 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
 
     // Fuse delayed CRSF ATTITUDE packet (arrives 2 ticks = 20 ms after FC sampled it).
     int csrc = (head - 2 + DRONE_HIST) % DRONE_HIST;
+    e->crsf_age++;
     if (e->crsf_valid[csrc]) {
+        e->crsf_age = 0;
         // Blend toward CRSF attitude (compensates roll/pitch drift completely; yaw drift
         // is tracked by x[6] = yaw_bias during camera updates).
         float dr = ekf_wrap_pi(e->crsf_ring[csrc][0] - e->rpy_hist[csrc][0]);
         float dp = e->crsf_ring[csrc][1] - e->rpy_hist[csrc][1];
         float dy = ekf_wrap_pi(e->crsf_ring[csrc][2] - e->rpy_hist[csrc][2]);
-        e->rpy_cur[0] = ekf_wrap_pi(e->rpy_cur[0] + 0.65f * dr);
-        e->rpy_cur[1] = clampf(e->rpy_cur[1] + 0.65f * dp, -EKF_PITCH_LIM, EKF_PITCH_LIM);
-        e->rpy_cur[2] = ekf_wrap_pi(e->rpy_cur[2] + 0.65f * dy);
+        e->rpy_cur[0] = ekf_wrap_pi(e->rpy_cur[0] + EKF_CRSF_GAIN * dr);
+        e->rpy_cur[1] = clampf(e->rpy_cur[1] + EKF_CRSF_GAIN * dp, -EKF_PITCH_LIM, EKF_PITCH_LIM);
+        e->rpy_cur[2] = ekf_wrap_pi(e->rpy_cur[2] + EKF_CRSF_GAIN * dy);
         for (int h = 0; h < DRONE_HIST; h++) {
-            e->rpy_hist[h][0] = ekf_wrap_pi(e->rpy_hist[h][0] + 0.65f * dr);
-            e->rpy_hist[h][1] = clampf(e->rpy_hist[h][1] + 0.65f * dp, -EKF_PITCH_LIM, EKF_PITCH_LIM);
-            e->rpy_hist[h][2] = ekf_wrap_pi(e->rpy_hist[h][2] + 0.65f * dy);
+            e->rpy_hist[h][0] = ekf_wrap_pi(e->rpy_hist[h][0] + EKF_CRSF_GAIN * dr);
+            e->rpy_hist[h][1] = clampf(e->rpy_hist[h][1] + EKF_CRSF_GAIN * dp, -EKF_PITCH_LIM, EKF_PITCH_LIM);
+            e->rpy_hist[h][2] = ekf_wrap_pi(e->rpy_hist[h][2] + EKF_CRSF_GAIN * dy);
         }
     }
 
@@ -281,29 +333,7 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
     float thrust = cmd[0] >= 0.0f ? t_hover + cmd[0] * (t_max - t_hover)
                                   : t_hover * (1.0f + cmd[0]);
     float f_nom = thrust / prof->mass; // m/s^2 specific thrust along body +z
-    if (EKF_SHADOW_THRUST && ccfg_nom != NULL && action_mode != 0) {
-        if (e->sh_rpm[0] < 0.0f) {
-            float hover = sqrtf(prof->mass * BASE_GRAVITY / (4.0f * ccfg_nom->k_thrust));
-            for (int m = 0; m < 4; m++) e->sh_rpm[m] = hover;
-            e->sh_ix = e->sh_iy = e->sh_iz = 0.0f;
-            e->sh_pwx = e->omega_est[0]; e->sh_pwy = e->omega_est[1]; e->sh_pwz = e->omega_est[2];
-        }
-        float a[4] = {cmd[0], wx_cmd / max_rate, wy_cmd / max_rate, wz_cmd / max_rate};
-        float tsum = 0.0f;
-        float inv_tau = 1.0f / fmaxf(prof->k_mot, 1e-4f);
-        for (int sub = 0; sub < ACTION_SUBSTEPS; sub++) {
-            float tgt[4];
-            ctbr_motor_rpms(ccfg_nom, a, e->omega_est[0], e->omega_est[1], e->omega_est[2],
-                &e->sh_ix, &e->sh_iy, &e->sh_iz, &e->sh_pwx, &e->sh_pwy, &e->sh_pwz, tgt);
-            float th = 0.0f;
-            for (int m = 0; m < 4; m++) {
-                e->sh_rpm[m] += (tgt[m] - e->sh_rpm[m]) * fminf(1.0f, DT * inv_tau);
-                th += ccfg_nom->k_thrust * e->sh_rpm[m] * e->sh_rpm[m];
-            }
-            tsum += th;
-        }
-        f_nom = (tsum / (float)ACTION_SUBSTEPS) / prof->mass;
-    }
+    if (f_shadow > 0.0f) f_nom = f_shadow;
 
     float R[9];
     float yaw_e = ekf_wrap_pi(e->rpy_cur[2] - e->x[6]);
