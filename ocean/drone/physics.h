@@ -556,3 +556,72 @@ static inline void physics_step_ctbr(Physics* phys, float* actions, CtbrStatev* 
         }
     }
 }
+
+// Betaflight ANGLE mode: a[0] = collective thrust, a[1] = roll angle (+-angle_limit_rad),
+// a[2] = pitch angle (+-angle_limit_rad), a[3] = yaw rate (+-max_rate). Uses FLU Euler
+// ZYX (+roll = roll right, +pitch = nose down) matching ground/sitl/sim.py, feeding the
+// inner CTBR rate loop at the 500 Hz physics rate.
+static inline void physics_step_angle(Physics* phys, float* actions, CtbrStatev* ctrl,
+        const CtbrConfig* cfgs, float angle_limit_rad, float angle_kp) {
+    for (int base = 0; base < phys->num_drones; base += DRONE_LANES) {
+        int lanes = phys->num_drones - base;
+        if (lanes > DRONE_LANES) lanes = DRONE_LANES;
+
+        Statev* s = &phys->state[base / DRONE_LANES];
+        const Paramsv* p = &phys->params[base / DRONE_LANES];
+        CtbrStatev* c = &ctrl[base / DRONE_LANES];
+
+        float act[DRONE_LANES][4];
+        for (int l = 0; l < DRONE_LANES; l++) {
+            int idx = base + (l < lanes ? l : 0);
+            float* a = &actions[4 * idx];
+            clamp4(a, -1.0f, 1.0f);
+            for (int k = 0; k < 4; k++) act[l][k] = a[k];
+        }
+
+        for (int sub = 0; sub < ACTION_SUBSTEPS; sub++) {
+            vf target_rpms[4];
+            for (int l = 0; l < DRONE_LANES; l++) {
+                float qw = s->quat.w[l], qx = s->quat.x[l];
+                float qy = s->quat.y[l], qz = s->quat.z[l];
+                float r20 = 2.0f * (qx * qz - qw * qy);
+                float r21 = 2.0f * (qy * qz + qw * qx);
+                float r22 = 1.0f - 2.0f * (qx * qx + qy * qy);
+                float pitch = -asinf(ctbr_clampf(r20, -1.0f, 1.0f));
+                float roll = atan2f(r21, r22);
+
+                const CtbrConfig* cfg = &cfgs[base + (l < lanes ? l : 0)];
+                float wx_des = angle_kp * (act[l][1] * angle_limit_rad - roll);
+                float wy_des = angle_kp * (act[l][2] * angle_limit_rad - pitch);
+                float rate_act[4] = {
+                    act[l][0],
+                    ctbr_clampf(wx_des / cfg->max_rate, -1.0f, 1.0f),
+                    ctbr_clampf(wy_des / cfg->max_rate, -1.0f, 1.0f),
+                    act[l][3],
+                };
+
+                float rpm[4];
+                float ix = c->ix[l], iy = c->iy[l], iz = c->iz[l];
+                float pwx = c->pwx[l], pwy = c->pwy[l], pwz = c->pwz[l];
+                ctbr_motor_rpms(cfg, rate_act, s->omega.x[l], s->omega.y[l], s->omega.z[l],
+                    &ix, &iy, &iz, &pwx, &pwy, &pwz, rpm);
+                c->ix[l] = ix; c->iy[l] = iy; c->iz[l] = iz;
+                c->pwx[l] = pwx; c->pwy[l] = pwy; c->pwz[l] = pwz;
+                for (int k = 0; k < 4; k++) target_rpms[k][l] = rpm[k];
+            }
+
+            if (phys->integrator == INTEGRATOR_RK2) {
+                rk2_step(s, p, target_rpms, DT);
+            } else {
+                rk4_step(s, p, target_rpms, DT);
+            }
+
+            vclamp3(&s->vel, -p->max_vel, p->max_vel);
+            vclamp3(&s->omega, -p->max_omega, p->max_omega);
+
+            for (int k = 0; k < 4; k++) {
+                s->rpms[k] = vclampf(s->rpms[k], (vf){0}, p->max_rpm);
+            }
+        }
+    }
+}

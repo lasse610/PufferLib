@@ -35,18 +35,22 @@ typedef enum {
     TASK_CUBE = 3,
     TASK_FLAG = 4,
     TASK_ROOM = 5,
+    TASK_FPV_RACE = 6,
 } TaskType;
 
-#define NUM_TASKS 6
+#define NUM_TASKS 7
 
 typedef enum {
     ACTION_MOTOR = 0, // 4 direct motor commands (upstream default)
     ACTION_CTBR = 1,  // collective thrust + body rates through a rate controller
+    ACTION_ANGLE = 2, // collective thrust + roll/pitch angles + yaw rate (Betaflight ANGLE)
 } ActionMode;
 
 // Observation/action delay ring size: up to DRONE_MAX_LATENCY policy steps (10 ms each).
 #define DRONE_MAX_LATENCY 8
 #define DRONE_HIST (DRONE_MAX_LATENCY + 1)
+
+#include "fpv_ekf.h"
 
 // Default rate-controller gains per profile (see physics.h CTBR); tuned on step
 // responses: whoop ~60 ms to 90% with ~3% overshoot, Crazyflie ~240 ms (slow motors).
@@ -164,6 +168,26 @@ struct Env {
     int room_hold_steps;
     float room_crash_penalty;
     int room_horizon;
+
+    // Onboard FPV racing + Betaflight ANGLE mode (all opt-in, neutral by default).
+    int obs_mode;            // 0 = state obs (default), 1 = onboard FPV gate corners
+    int fpv_use_att;         // 1 = include noisy CRSF gravity vector in obs[18..20]
+    float fpv_cam_pitch;     // deg upward camera tilt
+    float fpv_corner_noise;  // normalized [-1, 1] detector corner std
+    float fpv_drop_prob;     // per-camera-frame gate detector miss probability
+    float fpv_cam_hz;        // camera frame rate (e.g. 60 Hz; <=0 = every 100 Hz tick)
+    float angle_limit_deg;   // Betaflight ANGLE mode max tilt (deg)
+    float angle_kp;          // Betaflight ANGLE mode P gain (rad/s per rad)
+    float fpv_room_x, fpv_room_y, fpv_room_z;
+    float fpv_gate_radius;
+    int fpv_num_gates;
+    float fpv_gate_reward;
+    int fpv_horizon;
+    float* fpv_cam_pitch_rad; // [num_agents] per-episode camera mount pitch (rad)
+    float* fpv_cam_phase;     // [num_agents] random camera frame phase in [0, 1)
+    int* fpv_last_frame;      // [num_agents] last sampled camera frame index
+    float* fpv_cam_obs;       // [num_agents * 14] held camera features between frames
+    FpvEkf* ekf;              // [num_agents] visual-inertial EKF (obs_mode == 2)
 };
 
 // Task sampling fractions (set in puf_init for puf_log episode_frac keys)
@@ -201,9 +225,16 @@ void init(DroneEnv* env) {
     env->cmd_alpha = (float*)calloc(n, sizeof(float));
     env->cmd_filt = (float*)calloc((size_t)n * 4, sizeof(float));
     env->obs_frozen = (int*)calloc(n, sizeof(int));
+    env->fpv_cam_pitch_rad = (float*)calloc(n, sizeof(float));
+    env->fpv_cam_phase = (float*)calloc(n, sizeof(float));
+    env->fpv_last_frame = (int*)calloc(n, sizeof(int));
+    env->fpv_cam_obs = (float*)calloc((size_t)n * 14, sizeof(float));
+    env->ekf = (FpvEkf*)calloc(n, sizeof(FpvEkf));
     for (int i = 0; i < n; i++) {
         env->ctbr_drone[i] = env->ctbr;
         env->cmd_alpha[i] = 1.0f;
+        env->fpv_cam_pitch_rad[i] = env->fpv_cam_pitch * ((float)M_PI / 180.0f);
+        env->fpv_last_frame[i] = -1;
     }
 }
 
@@ -257,7 +288,7 @@ static inline int drone_sample_latency(DroneEnv* env, int lo, int hi) {
 
 // Sensing pipeline is idealized (upstream behaviour) when there is no delay and no noise.
 static inline bool drone_ideal_obs(const DroneEnv* env) {
-    return env->obs_latency_max == 0 && env->obs_noise_pos == 0.0f &&
+    return env->obs_mode == 0 && env->obs_latency_max == 0 && env->obs_noise_pos == 0.0f &&
         env->obs_noise_vel == 0.0f && env->obs_noise_att == 0.0f &&
         env->obs_noise_omega == 0.0f && env->obs_freeze_prob == 0.0f;
 }
@@ -288,6 +319,17 @@ void reset_agent(DroneEnv* env, int idx) {
     env->hist_fresh[idx] = 1;  // observation ring is refilled with the first sample
     // Before its first command arrives the FC holds the neutral command (hover/centered).
     memset(&env->act_hist[(size_t)idx * DRONE_HIST * 4], 0, DRONE_HIST * 4 * sizeof(float));
+    if (env->obs_mode != 0) {
+        float pitch_deg = env->fpv_cam_pitch;
+        if (env->dr > 0.0f) pitch_deg += rndf(-3.0f, 3.0f, &env->rng);
+        env->fpv_cam_pitch_rad[idx] = pitch_deg * ((float)M_PI / 180.0f);
+        env->fpv_cam_phase[idx] = rndf(0.0f, 1.0f, &env->rng);
+        env->fpv_last_frame[idx] = -1;
+        memset(&env->fpv_cam_obs[(size_t)idx * 14], 0, 14 * sizeof(float));
+        if (env->obs_mode == 2) {
+            ekf_reset(&env->ekf[idx], &agent->state, &env->rng);
+        }
+    }
 }
 
 // What an external tracker + flight controller would report: the true state plus
@@ -323,8 +365,304 @@ static Drone drone_sensed(DroneEnv* env, const Drone* d) {
     return s;
 }
 
+// Project one upright square gate into an onboard wide-angle analog FPV camera
+// (120 deg HFOV x 95 deg VFOV, pitched upward by cam_pitch_rad). Returns 1 if detected.
+static int fpv_project_gate(const Drone* d, const Target* gate, float cam_pitch_rad,
+        float noise_std, float drop_prob, unsigned int* rng, float out_uv[8]) {
+    const float tan_hfov2 = 1.7320508f; // tan(60 deg) -> 120 deg HFOV
+    const float tan_vfov2 = 1.0913085f; // tan(47.5 deg) -> 95 deg VFOV (4:3 analog)
+
+    if (drop_prob > 0.0f && rndf(0.0f, 1.0f, rng) < drop_prob) {
+        memset(out_uv, 0, 8 * sizeof(float));
+        return 0;
+    }
+
+    Vec3 right, up;
+    fpv_gate_axes(gate->normal, &right, &up);
+    float r = gate->radius;
+    Vec3 corners[4] = {
+        add3(sub3(gate->pos, scalmul3(right, r)), scalmul3(up, r)), // TL
+        add3(add3(gate->pos, scalmul3(right, r)), scalmul3(up, r)), // TR
+        sub3(add3(gate->pos, scalmul3(right, r)), scalmul3(up, r)), // BR
+        sub3(sub3(gate->pos, scalmul3(right, r)), scalmul3(up, r)), // BL
+    };
+
+    Quat q_inv = quat_inverse(d->state.quat);
+    float cp = cosf(cam_pitch_rad), sp = sinf(cam_pitch_rad);
+    int in_view = 0;
+    float uv[8];
+    for (int k = 0; k < 4; k++) {
+        Vec3 b = quat_rotate(q_inv, sub3(corners[k], d->state.pos));
+        float cz = b.x * cp + b.z * sp;
+        if (cz <= 0.08f) {
+            memset(out_uv, 0, 8 * sizeof(float));
+            return 0;
+        }
+        float cx = -b.y;
+        float cy = b.x * sp - b.z * cp;
+        float u = (cx / cz) / tan_hfov2;
+        float v = (cy / cz) / tan_vfov2;
+        if (fabsf(u) <= 1.05f && fabsf(v) <= 1.05f) in_view++;
+        if (noise_std > 0.0f) {
+            u += noise_std * rndn(rng);
+            v += noise_std * rndn(rng);
+        }
+        uv[2 * k] = clampf(u, -1.5f, 1.5f);
+        uv[2 * k + 1] = clampf(v, -1.5f, 1.5f);
+    }
+    if (in_view < 2) {
+        memset(out_uv, 0, 8 * sizeof(float));
+        return 0;
+    }
+    memcpy(out_uv, uv, 8 * sizeof(float));
+    return 1;
+}
+
+static void compute_fpv_observations(DroneEnv* env) {
+    for (int i = 0; i < env->num_agents; i++) {
+        Drone* d = &env->drones[i];
+        float* cam_obs = &env->fpv_cam_obs[(size_t)i * 14];
+        bool sample_cam = env->hist_fresh[i] || env->fpv_cam_hz <= 0.0f;
+        if (!sample_cam) {
+            int fidx = (int)floorf(((float)d->episode_length + env->fpv_cam_phase[i]) *
+                (env->fpv_cam_hz / 100.0f));
+            if (fidx != env->fpv_last_frame[i]) {
+                env->fpv_last_frame[i] = fidx;
+                sample_cam = true;
+            }
+        } else if (env->fpv_cam_hz > 0.0f) {
+            env->fpv_last_frame[i] = (int)floorf(((float)d->episode_length + env->fpv_cam_phase[i]) *
+                (env->fpv_cam_hz / 100.0f));
+        }
+
+        if (sample_cam) {
+            const Target* cur_gate = d->target;
+            const Target* next_gate = NULL;
+            if (env->task == TASK_FPV_RACE) {
+                fpv_race_get_gates(env, i, &cur_gate, &next_gate);
+            }
+            float uv[8];
+            int vis = fpv_project_gate(d, cur_gate, env->fpv_cam_pitch_rad[i],
+                env->fpv_corner_noise, env->fpv_drop_prob, &env->rng, uv);
+            memcpy(&cam_obs[0], uv, 8 * sizeof(float));
+            cam_obs[8] = (float)vis;
+
+            if (next_gate != NULL) {
+                float nuv[8];
+                int nvis = fpv_project_gate(d, next_gate, env->fpv_cam_pitch_rad[i],
+                    env->fpv_corner_noise, env->fpv_drop_prob, &env->rng, nuv);
+                if (nvis) {
+                    float cu = 0.25f * (nuv[0] + nuv[2] + nuv[4] + nuv[6]);
+                    float cv = 0.25f * (nuv[1] + nuv[3] + nuv[5] + nuv[7]);
+                    float umin = nuv[0], umax = nuv[0], vmin = nuv[1], vmax = nuv[1];
+                    for (int k = 1; k < 4; k++) {
+                        if (nuv[2 * k] < umin) umin = nuv[2 * k];
+                        if (nuv[2 * k] > umax) umax = nuv[2 * k];
+                        if (nuv[2 * k + 1] < vmin) vmin = nuv[2 * k + 1];
+                        if (nuv[2 * k + 1] > vmax) vmax = nuv[2 * k + 1];
+                    }
+                    cam_obs[9] = cu;
+                    cam_obs[10] = cv;
+                    cam_obs[11] = 0.5f * (umax - umin);
+                    cam_obs[12] = 0.5f * (vmax - vmin);
+                    cam_obs[13] = 1.0f;
+                } else {
+                    memset(&cam_obs[9], 0, 5 * sizeof(float));
+                }
+            } else {
+                memset(&cam_obs[9], 0, 5 * sizeof(float));
+            }
+        }
+
+        float* ring = &env->obs_hist[(size_t)i * DRONE_HIST * OBS_SIZE];
+        int head = env->hist_head[i];
+        float* dst = &ring[head * OBS_SIZE];
+        memset(dst, 0, OBS_SIZE * sizeof(float));
+        memcpy(&dst[0], cam_obs, 14 * sizeof(float));
+        if (env->fpv_use_att) {
+            Quat q = d->state.quat;
+            if (env->obs_noise_att > 0.0f) {
+                Quat dq = {1.0f,
+                    0.5f * env->obs_noise_att * rndn(&env->rng),
+                    0.5f * env->obs_noise_att * rndn(&env->rng),
+                    0.5f * env->obs_noise_att * rndn(&env->rng)};
+                float n = sqrtf(dq.w * dq.w + dq.x * dq.x + dq.y * dq.y + dq.z * dq.z);
+                dq = (Quat){dq.w / n, dq.x / n, dq.y / n, dq.z / n};
+                q = quat_mul(q, dq);
+            }
+            Vec3 down_body = quat_rotate(quat_inverse(q), (Vec3){0.0f, 0.0f, -1.0f});
+            dst[18] = down_body.x;
+            dst[19] = down_body.y;
+            dst[20] = down_body.z;
+        }
+        if (env->hist_fresh[i]) {
+            for (int h = 0; h < DRONE_HIST; h++)
+                if (h != head) memcpy(&ring[h * OBS_SIZE], dst, OBS_SIZE * sizeof(float));
+        }
+        bool frozen = false;
+        if (!env->hist_fresh[i]) {
+            if (env->obs_frozen[i] > 0) {
+                env->obs_frozen[i]--;
+                frozen = true;
+            } else if (env->obs_freeze_prob > 0.0f && rndf(0.0f, 1.0f, &env->rng) < env->obs_freeze_prob) {
+                env->obs_frozen[i] = env->obs_freeze_max > 1
+                    ? (int)(rand_r(&env->rng) % (unsigned int)env->obs_freeze_max) : 0;
+                frozen = true;
+            }
+        }
+        if (!frozen) {
+            int src = (head - env->obs_latency[i] + DRONE_HIST) % DRONE_HIST;
+            memcpy(env->agents[i].observations, &ring[src * OBS_SIZE], OBS_SIZE * sizeof(float));
+        }
+        // Laptop knows its own previous command with zero delay.
+        float* obs = env->agents[i].observations;
+        for (int k = 0; k < 4; k++)
+            obs[14 + k] = d->episode_length > 0 ? d->prev_action[k] : 0.0f;
+    }
+}
+
+static void compute_ekf_observations(DroneEnv* env) {
+    const Target* gates = NULL;
+    int num_gates = 0;
+    if (env->task == TASK_FPV_RACE) {
+        const FpvRaceConfig* fc = (const FpvRaceConfig*)env->task_config;
+        const FpvRaceState* fs = (const FpvRaceState*)env->task_state;
+        gates = fs->gates;
+        num_gates = fc->num_gates;
+    }
+
+    int obs_lat_nom = (env->obs_latency_min + env->obs_latency_max) / 2;
+    int act_lat_nom = (env->act_latency_min + env->act_latency_max) / 2;
+    float cam_pitch_nom_rad = env->fpv_cam_pitch * ((float)M_PI / 180.0f);
+    float angle_lim_rad = env->angle_limit_deg * ((float)M_PI / 180.0f);
+
+    for (int i = 0; i < env->num_agents; i++) {
+        Drone* d = &env->drones[i];
+        FpvEkf* e = &env->ekf[i];
+
+        if (!env->hist_fresh[i]) {
+            // 1. Capture 60 Hz onboard FPV corners of all visible gates into delayed cam_ring.
+            EkfCamFrame* cf = &e->cam_ring[e->ring_head];
+            cf->count = 0;
+            bool sample_cam = env->fpv_cam_hz <= 0.0f;
+            if (!sample_cam) {
+                int fidx = (int)floorf(((float)d->episode_length + env->fpv_cam_phase[i]) *
+                    (env->fpv_cam_hz / 100.0f));
+                if (fidx != env->fpv_last_frame[i]) {
+                    env->fpv_last_frame[i] = fidx;
+                    sample_cam = true;
+                }
+            }
+            if (sample_cam && gates != NULL && num_gates > 0) {
+                const FpvRaceState* fs = (const FpvRaceState*)env->task_state;
+                int start_g = fs->gate_idx[i];
+                for (int k = 0; k < num_gates && cf->count < EKF_MAX_VIS_GATES; k++) {
+                    int gid = (start_g + k) % num_gates;
+                    float uv[8];
+                    int vis = fpv_project_gate(d, &gates[gid], env->fpv_cam_pitch_rad[i],
+                        env->fpv_corner_noise, env->fpv_drop_prob, &env->rng, uv);
+                    if (vis) {
+                        int slot = cf->count++;
+                        cf->gate_id[slot] = gid;
+                        memcpy(cf->uv[slot], uv, 8 * sizeof(float));
+                    }
+                }
+            }
+
+            // 2. Predict EKF using nominal un-randomized physics + nominal delayed command.
+            int head = env->hist_head[i];
+            int asrc = (head - act_lat_nom + DRONE_HIST) % DRONE_HIST;
+            const float* cmd_nom = &env->act_hist[((size_t)i * DRONE_HIST + (size_t)asrc) * 4];
+            ekf_predict(e, &env->profile, env->ctbr.max_thrust_ratio, env->action_mode,
+                env->ctbr.max_rate, angle_lim_rad, env->angle_kp, cmd_nom,
+                &d->state, d->episode_length, &env->rng);
+
+            // 3. Delayed direct-reprojection update from camera frame captured obs_latency ago.
+            if (gates != NULL && num_gates > 0) {
+                ekf_update_cam(e, gates, num_gates, cam_pitch_nom_rad,
+                    env->obs_latency[i], obs_lat_nom);
+            }
+            e->ring_head = (e->ring_head + 1) % DRONE_HIST;
+        } else if (env->fpv_cam_hz > 0.0f) {
+            env->fpv_last_frame[i] = (int)floorf(((float)d->episode_length + env->fpv_cam_phase[i]) *
+                (env->fpv_cam_hz / 100.0f));
+        }
+
+        // 4. Build 23-float observation strictly from EKF state + known 3D gate map.
+        float R[9];
+        float yaw_e = ekf_wrap_pi(e->rpy_cur[2] - e->x[6]);
+        ekf_rpy_to_R(e->rpy_cur[0], e->rpy_cur[1], yaw_e, R, NULL);
+
+        // R^T * v rotates world vector v into estimated body frame.
+        float vx = e->x[3], vy = e->x[4], vz = e->x[5];
+        float vb_x = R[0] * vx + R[3] * vy + R[6] * vz;
+        float vb_y = R[1] * vx + R[4] * vy + R[7] * vz;
+        float vb_z = R[2] * vx + R[5] * vy + R[8] * vz;
+
+        const Target* cur_gate = d->target;
+        const Target* next_gate = d->target;
+        if (env->task == TASK_FPV_RACE) {
+            fpv_race_get_gates(env, i, &cur_gate, &next_gate);
+        }
+
+        float dcx = cur_gate->pos.x - e->x[0];
+        float dcy = cur_gate->pos.y - e->x[1];
+        float dcz = cur_gate->pos.z - e->x[2];
+        float tcb_x = R[0] * dcx + R[3] * dcy + R[6] * dcz;
+        float tcb_y = R[1] * dcx + R[4] * dcy + R[7] * dcz;
+        float tcb_z = R[2] * dcx + R[5] * dcy + R[8] * dcz;
+
+        float nx = cur_gate->normal.x, ny = cur_gate->normal.y, nz = cur_gate->normal.z;
+        float nb_x = R[0] * nx + R[3] * ny + R[6] * nz;
+        float nb_y = R[1] * nx + R[4] * ny + R[7] * nz;
+        float nb_z = R[2] * nx + R[5] * ny + R[8] * nz;
+
+        float dnx = next_gate->pos.x - e->x[0];
+        float dny = next_gate->pos.y - e->x[1];
+        float dnz = next_gate->pos.z - e->x[2];
+        float tnb_x = R[0] * dnx + R[3] * dny + R[6] * dnz;
+        float tnb_y = R[1] * dnx + R[4] * dny + R[7] * dnz;
+        float tnb_z = R[2] * dnx + R[5] * dny + R[8] * dnz;
+
+        float* obs = env->agents[i].observations;
+        float vdenom = env->profile.max_vel * 1.7320508f;
+        float wdenom = env->profile.max_omega;
+        obs[0] = clampf(vb_x / vdenom, -2.0f, 2.0f);
+        obs[1] = clampf(vb_y / vdenom, -2.0f, 2.0f);
+        obs[2] = clampf(vb_z / vdenom, -2.0f, 2.0f);
+        obs[3] = clampf(e->omega_est[0] / wdenom, -2.0f, 2.0f);
+        obs[4] = clampf(e->omega_est[1] / wdenom, -2.0f, 2.0f);
+        obs[5] = clampf(e->omega_est[2] / wdenom, -2.0f, 2.0f);
+        obs[6] = -R[6];
+        obs[7] = -R[7];
+        obs[8] = -R[8];
+        obs[9]  = tanhf(tcb_x * 0.2f);
+        obs[10] = tanhf(tcb_y * 0.2f);
+        obs[11] = tanhf(tcb_z * 0.2f);
+        obs[12] = tanhf(tcb_x * 2.0f);
+        obs[13] = tanhf(tcb_y * 2.0f);
+        obs[14] = tanhf(tcb_z * 2.0f);
+        obs[15] = nb_x;
+        obs[16] = nb_y;
+        obs[17] = nb_z;
+        obs[18] = tanhf(tnb_x * 0.2f);
+        obs[19] = tanhf(tnb_y * 0.2f);
+        obs[20] = tanhf(tnb_z * 0.2f);
+        obs[21] = tanhf((float)e->blind_steps * 0.02f);
+        obs[22] = e->x[7] - 1.0f;
+    }
+}
+
 void compute_observations(DroneEnv* env) {
-    bool is_race = (env->task == TASK_RACE);
+    if (env->obs_mode == 2) {
+        compute_ekf_observations(env);
+        return;
+    }
+    if (env->obs_mode != 0) {
+        compute_fpv_observations(env);
+        return;
+    }
+    bool is_race = (env->task == TASK_RACE || env->task == TASK_FPV_RACE);
     if (drone_ideal_obs(env)) {
         for (int i = 0; i < env->num_agents; i++)
             compute_drone_observations(&env->drones[i],
@@ -426,6 +764,10 @@ static void drone_tick(DroneEnv* env) {
         if (env->action_mode == ACTION_CTBR) {
             physics_step_ctbr((Physics*)env->physics, acts,
                 (CtbrStatev*)env->ctbr_state, env->ctbr_drone);
+        } else if (env->action_mode == ACTION_ANGLE) {
+            physics_step_angle((Physics*)env->physics, acts,
+                (CtbrStatev*)env->ctbr_state, env->ctbr_drone,
+                env->angle_limit_deg * ((float)M_PI / 180.0f), env->angle_kp);
         } else {
             physics_step((Physics*)env->physics, acts);
         }
@@ -505,9 +847,17 @@ void puf_close(DroneEnv* env) {
     free(env->cmd_alpha);
     free(env->cmd_filt);
     free(env->obs_frozen);
+    free(env->fpv_cam_pitch_rad);
+    free(env->fpv_cam_phase);
+    free(env->fpv_last_frame);
+    free(env->fpv_cam_obs);
+    free(env->ekf);
     env->ctbr_drone = NULL;
     env->k_thrust0 = env->thrust_drift_rate = env->cmd_alpha = env->cmd_filt = NULL;
     env->obs_frozen = NULL;
+    env->fpv_cam_pitch_rad = env->fpv_cam_phase = env->fpv_cam_obs = NULL;
+    env->fpv_last_frame = NULL;
+    env->ekf = NULL;
     env->ctbr_state = NULL;
     env->obs_latency = env->act_latency = env->hist_head = env->hist_fresh = NULL;
     env->obs_hist = env->act_hist = env->act_cmd = NULL;
@@ -531,6 +881,18 @@ static void drone_fill_task_config(DroneEnv* env) {
         cfg->alpha_hover = env->alpha_hover;
         cfg->alpha_dist = env->hover_alpha_dist;
         cfg->horizon = env->room_horizon;
+        env->task_config = cfg;
+    } else if (env->task == TASK_FPV_RACE) {
+        FpvRaceConfig* cfg = (FpvRaceConfig*)calloc(1, sizeof(FpvRaceConfig));
+        cfg->room_x = env->fpv_room_x;
+        cfg->room_y = env->fpv_room_y;
+        cfg->room_z = env->fpv_room_z;
+        cfg->gate_radius = env->fpv_gate_radius;
+        cfg->num_gates = env->fpv_num_gates;
+        cfg->gate_reward = env->fpv_gate_reward;
+        cfg->alpha_dist = env->race_alpha_dist;
+        cfg->crash_penalty = env->room_crash_penalty;
+        cfg->horizon = env->fpv_horizon;
         env->task_config = cfg;
     } else if (env->task == TASK_RACE) {
         RaceConfig* cfg = (RaceConfig*)calloc(1, sizeof(RaceConfig));
@@ -639,6 +1001,7 @@ void puf_init(Env* env, Dict* kwargs) {
     task_fracs[TASK_CUBE] = dict_get(kwargs, "cube_frac");
     task_fracs[TASK_FLAG] = dict_get(kwargs, "flag_frac");
     task_fracs[TASK_ROOM] = drone_kw(kwargs, "room_frac", 0.0f);
+    task_fracs[TASK_FPV_RACE] = drone_kw(kwargs, "fpv_race_frac", 0.0f);
 
     float total = 0.0f;
     for (int t = 0; t < NUM_TASKS; t++) total += task_fracs[t];
@@ -673,6 +1036,21 @@ void puf_init(Env* env, Dict* kwargs) {
     env->room_hold_steps = (int)drone_kw(kwargs, "room_hold_steps", 200.0f);
     env->room_crash_penalty = drone_kw(kwargs, "room_crash_penalty", 10.0f);
     env->room_horizon = (int)drone_kw(kwargs, "room_horizon", 2000.0f);
+    env->obs_mode = (int)drone_kw(kwargs, "obs_mode", 0.0f);
+    env->fpv_use_att = (int)drone_kw(kwargs, "fpv_use_att", 0.0f);
+    env->fpv_cam_pitch = drone_kw(kwargs, "fpv_cam_pitch", 20.0f);
+    env->fpv_corner_noise = drone_kw(kwargs, "fpv_corner_noise", 0.015f);
+    env->fpv_drop_prob = drone_kw(kwargs, "fpv_drop_prob", 0.05f);
+    env->fpv_cam_hz = drone_kw(kwargs, "fpv_cam_hz", 60.0f);
+    env->angle_limit_deg = drone_kw(kwargs, "angle_limit_deg", 50.0f);
+    env->angle_kp = drone_kw(kwargs, "angle_kp", 6.0f);
+    env->fpv_room_x = drone_kw(kwargs, "fpv_room_x", 7.0f);
+    env->fpv_room_y = drone_kw(kwargs, "fpv_room_y", 6.0f);
+    env->fpv_room_z = drone_kw(kwargs, "fpv_room_z", 2.5f);
+    env->fpv_gate_radius = drone_kw(kwargs, "fpv_gate_radius", 0.35f);
+    env->fpv_num_gates = (int)drone_kw(kwargs, "fpv_num_gates", 6.0f);
+    env->fpv_gate_reward = drone_kw(kwargs, "fpv_gate_reward", 4.0f);
+    env->fpv_horizon = (int)drone_kw(kwargs, "fpv_horizon", 1500.0f);
 
     drone_fill_task_config(env);
 
@@ -764,6 +1142,16 @@ void puf_log(Log* log, Dict* out) {
         dict_set(out, "room/near_frac", task_avg(r->keys[2], r->n));
         dict_set(out, "room/waypoints", task_avg(r->keys[3], r->n));
         dict_set(out, "room/episode_frac", r->n);
+    }
+    if (log->task[TASK_FPV_RACE].n > 0.0f || (first && task_fracs[TASK_FPV_RACE] > 0.0f)) {
+        TaskLog* r = &log->task[TASK_FPV_RACE];
+        dict_set(out, "fpv/perf", task_avg(r->perf, r->n));
+        dict_set(out, "fpv/score", task_avg(r->score, r->n));
+        dict_set(out, "fpv/gates", task_avg(r->keys[0], r->n));
+        dict_set(out, "fpv/lap", task_avg(r->keys[1], r->n));
+        dict_set(out, "fpv/crash", task_avg(r->keys[2], r->n));
+        dict_set(out, "fpv/vel", task_avg(r->keys[3], r->n));
+        dict_set(out, "fpv/episode_frac", r->n);
     }
 
     first = 0;

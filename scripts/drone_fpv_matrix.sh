@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# €0 Go/No-Go benchmark for onboard-FPV indoor gate racing (no external cameras).
+#   bash scripts/drone_fpv_matrix.sh F0_oracle | F1_fpv_angle | F2_fpv_acro | F3_fpv_acro_att
+set -euo pipefail
+. scripts/aalto_puffer_env.sh
+bash build.sh drone puffer_drone
+mkdir -p logs_fpv
+
+COMMON="--env.hover_frac=0 --env.race_frac=0 --env.room_frac=0 --env.fpv_race_frac=1 \
+--env.drone_profile=1 --env.ctbr_max_thrust=2.8 --env.dr=0.10 \
+--env.obs_latency_min=3 --env.obs_latency_max=5 --env.act_latency_min=1 --env.act_latency_max=2 \
+--env.thrust_scale_min=0.88 --env.thrust_scale_max=1.07 --env.thrust_drift=0.05 \
+--env.thrust_curve_min=0.90 --env.thrust_curve_max=1.12 --env.rate_gain_dr=0.15 --env.rate_scale_dr=0.05 \
+--env.cmd_lag_max=0.015 --env.ext_force_dr=0.05 --env.com_offset_max=0.0015 \
+--env.alpha_omega=0.002 --env.alpha_action=0.005 \
+--train.ent_coef=0.002 --train.total_timesteps=${FPV_STEPS:-1500000000} --base.checkpoint_interval=200"
+
+FPV_CAM="--env.obs_mode=1 --env.fpv_cam_pitch=20.0 --env.fpv_corner_noise=0.015 \
+--env.fpv_drop_prob=0.05 --env.fpv_cam_hz=60.0"
+
+for name in "$@"; do
+    case "$name" in
+        F0_oracle)
+            args="$COMMON --env.obs_mode=0 --env.action_mode=1"
+            ;;
+        F1_fpv_angle)
+            args="$COMMON $FPV_CAM --env.action_mode=2 --env.angle_limit_deg=50.0 --env.angle_kp=6.0 --env.fpv_use_att=0"
+            ;;
+        F2_fpv_acro)
+            args="$COMMON $FPV_CAM --env.action_mode=1 --env.fpv_use_att=0"
+            ;;
+        F3_fpv_acro_att)
+            args="$COMMON $FPV_CAM --env.action_mode=1 --env.fpv_use_att=1 --env.obs_noise_att=0.04"
+            ;;
+        F4_fpv_angle_clean)
+            args="$COMMON --env.obs_mode=1 --env.fpv_cam_pitch=20.0 --env.fpv_corner_noise=0.0 --env.fpv_drop_prob=0.0 --env.fpv_cam_hz=0.0 --env.obs_latency_min=0 --env.obs_latency_max=0 --env.act_latency_min=0 --env.act_latency_max=0 --env.action_mode=2 --env.angle_limit_deg=50.0 --env.angle_kp=6.0 --env.fpv_use_att=0"
+            ;;
+        F5_ekf_acro)
+            args="$COMMON --env.obs_mode=2 --env.fpv_cam_pitch=20.0 --env.fpv_corner_noise=0.015 --env.fpv_drop_prob=0.05 --env.fpv_cam_hz=60.0 --env.action_mode=1"
+            ;;
+        F6_ekf_angle)
+            args="$COMMON --env.obs_mode=2 --env.fpv_cam_pitch=20.0 --env.fpv_corner_noise=0.015 --env.fpv_drop_prob=0.05 --env.fpv_cam_hz=60.0 --env.action_mode=2 --env.angle_limit_deg=50.0 --env.angle_kp=6.0"
+            ;;
+        F6_ekf_angle_lowlr)
+            args="$COMMON --env.obs_mode=2 --env.fpv_cam_pitch=20.0 --env.fpv_corner_noise=0.015 --env.fpv_drop_prob=0.05 --env.fpv_cam_hz=60.0 --env.action_mode=2 --env.angle_limit_deg=50.0 --env.angle_kp=6.0 --train.learning_rate=0.005 --train.ent_coef=0.0005"
+            ;;
+        *)
+            echo "unknown config $name" >&2
+            exit 1
+            ;;
+    esac
+    echo "== $name: $args"
+    # shellcheck disable=SC2086
+    ./puffer_drone train $args > "logs_fpv/$name.log" 2>&1
+    ls -td checkpoints/drone/*/ | head -1 > "logs_fpv/$name.ckpt"
+    echo "   done, checkpoints in $(cat "logs_fpv/$name.ckpt")"
+done

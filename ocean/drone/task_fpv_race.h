@@ -1,0 +1,258 @@
+#include "drone.h"
+
+// Indoor FPV gate racing: fly a closed loop of upright square gates inside an
+// apartment-sized room (7 x 6 x 2.5 m). Touching the floor, ceiling, walls, or
+// clipping a gate frame ends the episode as a crash.
+
+#define FPV_DRONE_RADIUS 0.05f
+#define FPV_FRAME_OUTER 0.14f
+#define FPV_WALL_MARGIN 0.65f
+
+typedef struct {
+    float room_x, room_y, room_z;
+    float gate_radius;      // half-width / half-height of the square opening (m)
+    int num_gates;
+    float gate_reward;
+    float alpha_dist;
+    float crash_penalty;
+    int horizon;
+} FpvRaceConfig;
+
+typedef struct {
+    Target* gates;
+    int* gate_idx;
+    int* gates_passed;
+    int* crashed;
+    float* vel_sum;
+} FpvRaceState;
+
+static inline Vec3 fpv_cross3(Vec3 a, Vec3 b) {
+    return (Vec3){
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    };
+}
+
+// Orthonormal gate axes in world frame: normal points along travel direction,
+// right points to the pilot's right when approaching from the front, up is upright.
+static inline void fpv_gate_axes(Vec3 normal, Vec3* right, Vec3* up) {
+    Vec3 world_up = (Vec3){0.0f, 0.0f, 1.0f};
+    Vec3 r = fpv_cross3(normal, world_up);
+    float rn = norm3(r);
+    if (rn < 1e-5f) {
+        r = (Vec3){0.0f, -1.0f, 0.0f};
+    } else {
+        r = scalmul3(r, 1.0f / rn);
+    }
+    Vec3 u = fpv_cross3(r, normal);
+    float un = norm3(u);
+    if (un < 1e-5f) {
+        u = world_up;
+    } else {
+        u = scalmul3(u, 1.0f / un);
+    }
+    *right = r;
+    *up = u;
+}
+
+static void fpv_race_init(DroneEnv* env) {
+    FpvRaceConfig* cfg = (FpvRaceConfig*)env->task_config;
+    FpvRaceState* s = (FpvRaceState*)calloc(1, sizeof(FpvRaceState));
+    s->gates = (Target*)calloc(cfg->num_gates, sizeof(Target));
+    s->gate_idx = (int*)calloc(env->num_agents, sizeof(int));
+    s->gates_passed = (int*)calloc(env->num_agents, sizeof(int));
+    s->crashed = (int*)calloc(env->num_agents, sizeof(int));
+    s->vel_sum = (float*)calloc(env->num_agents, sizeof(float));
+    env->task_state = s;
+}
+
+static void fpv_race_close(DroneEnv* env) {
+    FpvRaceState* s = (FpvRaceState*)env->task_state;
+    if (s != NULL) {
+        free(s->gates);
+        free(s->gate_idx);
+        free(s->gates_passed);
+        free(s->crashed);
+        free(s->vel_sum);
+        free(s);
+    }
+    free(env->task_config);
+}
+
+static inline bool fpv_room_crashed(const FpvRaceConfig* c, Vec3 p) {
+    float r = FPV_DRONE_RADIUS;
+    return p.z < r || p.z > c->room_z - r ||
+        fabsf(p.x) > 0.5f * c->room_x - r || fabsf(p.y) > 0.5f * c->room_y - r;
+}
+
+// Square gate crossing check: +1 = clean pass through opening in valid direction,
+// -1 = hit the gate frame (or flew through backwards), 0 = did not cross plane.
+static inline int fpv_check_gate(Vec3 pos, Vec3 prev_pos, const Target* gate) {
+    float prev_dot = dot3(sub3(prev_pos, gate->pos), gate->normal);
+    float new_dot = dot3(sub3(pos, gate->pos), gate->normal);
+    bool valid_dir = (prev_dot < 0.0f && new_dot >= 0.0f);
+    bool wrong_dir = (prev_dot > 0.0f && new_dot <= 0.0f);
+    if (!valid_dir && !wrong_dir) return 0;
+
+    Vec3 dir = sub3(pos, prev_pos);
+    float denom = dot3(gate->normal, dir);
+    if (fabsf(denom) < 1e-9f) return 0;
+
+    float t = -prev_dot / denom;
+    Vec3 hit = add3(prev_pos, scalmul3(dir, t));
+    Vec3 rel = sub3(hit, gate->pos);
+    Vec3 right, up;
+    fpv_gate_axes(gate->normal, &right, &up);
+    float lx = fabsf(dot3(rel, right));
+    float ly = fabsf(dot3(rel, up));
+
+    float clear = gate->radius - FPV_DRONE_RADIUS;
+    float outer = gate->radius + FPV_FRAME_OUTER;
+    if (valid_dir && lx < clear && ly < clear) return 1;
+    if (lx < outer && ly < outer) return -1;
+    return 0;
+}
+
+static void fpv_race_env_reset(DroneEnv* env) {
+    FpvRaceConfig* c = (FpvRaceConfig*)env->task_config;
+    FpvRaceState* s = (FpvRaceState*)env->task_state;
+    unsigned int* rng = &env->rng;
+
+    int n = c->num_gates;
+    float dir_sign = (rand_r(rng) & 1) ? 1.0f : -1.0f;
+    float theta0 = rndf(0.0f, 2.0f * (float)M_PI, rng);
+    float max_rx = 0.5f * c->room_x - FPV_WALL_MARGIN - c->gate_radius;
+    float max_ry = 0.5f * c->room_y - FPV_WALL_MARGIN - c->gate_radius;
+    float rx = rndf(0.65f * max_rx, 0.95f * max_rx, rng);
+    float ry = rndf(0.65f * max_ry, 0.95f * max_ry, rng);
+    float z_lo = c->gate_radius + 0.30f;
+    float z_hi = c->room_z - c->gate_radius - 0.35f;
+
+    for (int i = 0; i < n; i++) {
+        float ang = theta0 + dir_sign * (2.0f * (float)M_PI * (float)i / (float)n +
+            rndf(-0.18f, 0.18f, rng));
+        float rscale = rndf(0.80f, 1.05f, rng);
+        float gx = clampf(rx * rscale * cosf(ang), -max_rx, max_rx);
+        float gy = clampf(ry * rscale * sinf(ang), -max_ry, max_ry);
+        float gz = rndf(z_lo, z_hi, rng);
+        s->gates[i] = (Target){0};
+        s->gates[i].pos = (Vec3){gx, gy, gz};
+        s->gates[i].radius = c->gate_radius;
+    }
+
+    for (int i = 0; i < n; i++) {
+        Vec3 prev = s->gates[(i - 1 + n) % n].pos;
+        Vec3 next = s->gates[(i + 1) % n].pos;
+        Vec3 tang = sub3(next, prev);
+        float len = norm3(tang);
+        if (len < 1e-5f) {
+            tang = (Vec3){1.0f, 0.0f, 0.0f};
+        } else {
+            tang = scalmul3(tang, 1.0f / len);
+        }
+        // Keep gates upright (nearly vertical plane, like physical stands).
+        tang.z = clampf(tang.z, -0.20f, 0.20f);
+        len = norm3(tang);
+        s->gates[i].normal = scalmul3(tang, 1.0f / len);
+    }
+}
+
+static inline Quat fpv_spawn_quat(float yaw, unsigned int* rng) {
+    float rx = rndf(-0.14f, 0.14f, rng);
+    float ry = rndf(-0.14f, 0.14f, rng);
+    Quat qz = {cosf(0.5f * yaw), 0.0f, 0.0f, sinf(0.5f * yaw)};
+    Quat qx = {cosf(0.5f * rx), sinf(0.5f * rx), 0.0f, 0.0f};
+    Quat qy = {cosf(0.5f * ry), 0.0f, sinf(0.5f * ry), 0.0f};
+    return quat_mul(qz, quat_mul(qy, qx));
+}
+
+static void fpv_race_reset(DroneEnv* env, Drone* agent, int idx) {
+    FpvRaceConfig* c = (FpvRaceConfig*)env->task_config;
+    FpvRaceState* s = (FpvRaceState*)env->task_state;
+    unsigned int* rng = &env->rng;
+
+    int g = (int)(rand_r(rng) % (unsigned int)c->num_gates);
+    const Target* gate = &s->gates[g];
+    float back = rndf(1.2f, 1.9f, rng);
+    Vec3 p = sub3(gate->pos, scalmul3(gate->normal, back));
+    p.x = clampf(p.x + rndf(-0.20f, 0.20f, rng), -0.5f * c->room_x + 0.35f, 0.5f * c->room_x - 0.35f);
+    p.y = clampf(p.y + rndf(-0.20f, 0.20f, rng), -0.5f * c->room_y + 0.35f, 0.5f * c->room_y - 0.35f);
+    p.z = clampf(p.z + rndf(-0.18f, 0.18f, rng), 0.35f, c->room_z - 0.35f);
+
+    Vec3 to_gate = sub3(gate->pos, p);
+    float yaw = atan2f(to_gate.y, to_gate.x) + rndf(-0.30f, 0.30f, rng);
+    agent->state.pos = p;
+    agent->state.quat = fpv_spawn_quat(yaw, rng);
+    agent->state.vel = (Vec3){
+        0.2f * rndn(rng),
+        0.2f * rndn(rng),
+        0.15f * rndn(rng),
+    };
+    agent->state.omega = (Vec3){
+        0.3f * rndn(rng),
+        0.3f * rndn(rng),
+        0.3f * rndn(rng),
+    };
+
+    s->gate_idx[idx] = g;
+    s->gates_passed[idx] = 0;
+    s->crashed[idx] = 0;
+    s->vel_sum[idx] = 0.0f;
+    *agent->target = *gate;
+}
+
+static float fpv_race_reward(DroneEnv* env, Drone* agent, int idx, StepCache* cache) {
+    FpvRaceConfig* c = (FpvRaceConfig*)env->task_config;
+    FpvRaceState* s = (FpvRaceState*)env->task_state;
+
+    s->vel_sum[idx] += cache->vel;
+
+    if (fpv_room_crashed(c, agent->state.pos)) {
+        s->crashed[idx] = 1;
+        return -c->crash_penalty;
+    }
+
+    float reward = c->alpha_dist * (cache->prev_dist - cache->dist);
+    int res = fpv_check_gate(agent->state.pos, agent->prev_pos, &s->gates[s->gate_idx[idx]]);
+    if (res == 1) {
+        s->gates_passed[idx]++;
+        s->gate_idx[idx] = (s->gate_idx[idx] + 1) % c->num_gates;
+        *agent->target = s->gates[s->gate_idx[idx]];
+        reward += c->gate_reward;
+    } else if (res == -1) {
+        s->crashed[idx] = 1;
+        return -c->crash_penalty;
+    }
+    return reward;
+}
+
+static bool fpv_race_done(DroneEnv* env, Drone* agent, int idx, StepCache* cache) {
+    FpvRaceConfig* c = (FpvRaceConfig*)env->task_config;
+    FpvRaceState* s = (FpvRaceState*)env->task_state;
+    return s->crashed[idx] || agent->episode_length >= c->horizon;
+}
+
+static void fpv_race_log(DroneEnv* env, Drone* agent, int idx, Log* log, StepCache* cache) {
+    FpvRaceConfig* c = (FpvRaceConfig*)env->task_config;
+    FpvRaceState* s = (FpvRaceState*)env->task_state;
+    TaskLog* t = &log->task[TASK_FPV_RACE];
+    float passed = (float)s->gates_passed[idx];
+    t->n += 1.0f;
+    t->perf += fminf(passed / (float)c->num_gates, 1.0f);
+    t->score += passed;
+    t->keys[0] += passed;
+    t->keys[1] += s->gates_passed[idx] >= c->num_gates ? 1.0f : 0.0f;
+    t->keys[2] += (float)s->crashed[idx];
+    t->keys[3] += agent->episode_length > 0 ? s->vel_sum[idx] / (float)agent->episode_length : 0.0f;
+}
+
+// Helper for onboard FPV corner observations: returns current and next-next gates.
+static inline void fpv_race_get_gates(const DroneEnv* env, int idx,
+        const Target** cur_out, const Target** next_out) {
+    const FpvRaceConfig* c = (const FpvRaceConfig*)env->task_config;
+    const FpvRaceState* s = (const FpvRaceState*)env->task_state;
+    int g = s->gate_idx[idx];
+    *cur_out = &s->gates[g];
+    *next_out = &s->gates[(g + 1) % c->num_gates];
+}

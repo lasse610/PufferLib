@@ -469,11 +469,33 @@ void DrawDronePrimitive(Client* client, Drone* agent, float* actions, Color body
 
 // Task-specific overlays
 static void render_task(DroneEnv* env, Client* client) {
-    if (env->task != TASK_RACE) return;
-    RaceConfig* cfg = (RaceConfig*)env->task_config;
-    RaceState* state = (RaceState*)env->task_state;
-    for (int i = 0; i < cfg->max_rings; i++)
-        DrawRing3D(state->ring_buffer[i], 0.1f, GREEN, BLUE);
+    if (env->task == TASK_RACE) {
+        RaceConfig* cfg = (RaceConfig*)env->task_config;
+        RaceState* state = (RaceState*)env->task_state;
+        for (int i = 0; i < cfg->max_rings; i++)
+            DrawRing3D(state->ring_buffer[i], 0.1f, GREEN, BLUE);
+    } else if (env->task == TASK_FPV_RACE) {
+        FpvRaceConfig* cfg = (FpvRaceConfig*)env->task_config;
+        FpvRaceState* state = (FpvRaceState*)env->task_state;
+        int cur = state->gate_idx[client->selected_drone];
+        for (int i = 0; i < cfg->num_gates; i++) {
+            Target g = state->gates[i];
+            Vec3 right, up;
+            fpv_gate_axes(g.normal, &right, &up);
+            float r = g.radius;
+            Vec3 c[4] = {
+                add3(sub3(g.pos, scalmul3(right, r)), scalmul3(up, r)),
+                add3(add3(g.pos, scalmul3(right, r)), scalmul3(up, r)),
+                sub3(add3(g.pos, scalmul3(right, r)), scalmul3(up, r)),
+                sub3(sub3(g.pos, scalmul3(right, r)), scalmul3(up, r)),
+            };
+            Color col = (i == cur) ? GREEN : SKYBLUE;
+            for (int k = 0; k < 4; k++) {
+                Vec3 a = c[k], b = c[(k + 1) % 4];
+                DrawLine3D((Vector3){a.x, a.y, a.z}, (Vector3){b.x, b.y, b.z}, col);
+            }
+        }
+    }
 }
 
 void puf_render(DroneEnv* env) {
@@ -567,6 +589,9 @@ void puf_render(DroneEnv* env) {
     if (env->task == TASK_ROOM) {
         RoomConfig* rc = (RoomConfig*)env->task_config;
         DrawCubeWires((Vector3){0, 0, 0.5f * rc->room_z}, rc->room_x, rc->room_y, rc->room_z, YELLOW);
+    } else if (env->task == TASK_FPV_RACE) {
+        FpvRaceConfig* fc = (FpvRaceConfig*)env->task_config;
+        DrawCubeWires((Vector3){0, 0, 0.5f * fc->room_z}, fc->room_x, fc->room_y, fc->room_z, YELLOW);
     }
 
     // Draw drones
@@ -612,7 +637,7 @@ void puf_render(DroneEnv* env) {
 
     // Hover-family: cheap cubes so sphere/cube/flag formations are visible
     // without 64 DrawSphere tessellations (that path was a web FPS cliff).
-    if (env->task != TASK_RACE) {
+    if (env->task != TASK_RACE && env->task != TASK_FPV_RACE) {
         float s = (env->task == TASK_HOVER) ? 0.12f : 0.18f;
         for (int i = 0; i < env->num_agents; i++) {
             Vec3 t = env->drones[i].target->pos;
