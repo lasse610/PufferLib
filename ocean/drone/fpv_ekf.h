@@ -127,6 +127,7 @@ typedef struct {
     float sh_ix, sh_iy, sh_iz, sh_pwx, sh_pwy, sh_pwz;
     float sh_fnom;           // last predicted specific thrust (diagnostics)
     float sh_w[3];           // shadow body rates (rotational twin)
+    int map_track;           // track id the gate-offset states belong to (map persistence)
     int crsf_age;            // ticks since the last CRSF attitude fusion (diagnostics)
     float cmd_model[4];      // expected applied command (latency-averaged, FC-smoothed); 0 at spawn
     float cand_dx[16][3];     // per-gate pending (unconfirmed) large correction

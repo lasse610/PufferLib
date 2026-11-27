@@ -21,6 +21,7 @@ typedef struct {
 typedef struct {
     Target* gates;      // true gates (physics, crossing, what the camera sees)
     Target* gates_map;  // measured gate map the ground station believes (EKF + policy obs)
+    int track_id;       // increments whenever a new track is generated
     int* gate_idx;
     int* gates_passed;
     int* crashed;
@@ -123,6 +124,7 @@ static void fpv_race_env_reset(DroneEnv* env) {
     unsigned int* rng = &env->rng;
 
     int n = c->num_gates;
+    s->track_id++;
     float dir_sign = (rand_r(rng) & 1) ? 1.0f : -1.0f;
     float theta0 = rndf(0.0f, 2.0f * (float)M_PI, rng);
     float max_rx = 0.5f * c->room_x - FPV_WALL_MARGIN - c->gate_radius;

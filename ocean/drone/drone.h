@@ -209,6 +209,7 @@ struct Env {
     float fpv_mount_err;      // camera mount yaw/roll error std (deg), per episode
     float fpv_lens_k_err;     // residual radial distortion after calibration, std of k
     float* fpv_cam_err;       // [num_agents * 3] mount yaw, mount roll (rad), lens k
+    int fpv_map_persist;      // 1 = refined gate map carries over across episodes on a track
     int fpv_hover_calib;      // 1 = EKF starts with a hover-calibrated thrust scale
     int fpv_spawn_mode;       // 0 = legacy spawn, 1 = safe (no wall-clamped oblique starts)
     int fpv_obs_truth;        // ABLATION: bitmask of estimate parts replaced by truth in obs
@@ -371,7 +372,28 @@ void reset_agent(DroneEnv* env, int idx) {
                 float s_true = (agent->params.k_thrust / env->profile.k_thrust) * (env->profile.mass / agent->params.mass);
                 thr_prior = s_true * (1.0f + 0.02f * rndn(&env->rng));
             }
-            ekf_reset(&env->ekf[idx], &agent->state, &env->rng, thr_prior);
+            // fpv_map_persist: the refined gate map survives the reset (later laps / flights on
+            // the same track start from what earlier ones learned); drone states start fresh.
+            FpvEkf* ek = &env->ekf[idx];
+            enum { NG3 = 3 * EKF_MAX_GATES };
+            float keep_x[NG3], keep_P[NG3][NG3];
+            int keep = 0, track = 0;
+            if (env->task == TASK_FPV_RACE) track = ((const FpvRaceState*)env->task_state)->track_id;
+            if (env->fpv_map_persist && track > 0 && ek->map_track == track) {
+                keep = 1;
+                for (int a = 0; a < NG3; a++) {
+                    keep_x[a] = ek->x[EKF_GATE0 + a];
+                    for (int b = 0; b < NG3; b++) keep_P[a][b] = ek->P[EKF_GATE0 + a][EKF_GATE0 + b];
+                }
+            }
+            ekf_reset(ek, &agent->state, &env->rng, thr_prior);
+            if (keep) {
+                for (int a = 0; a < NG3; a++) {
+                    ek->x[EKF_GATE0 + a] = keep_x[a];
+                    for (int b = 0; b < NG3; b++) ek->P[EKF_GATE0 + a][EKF_GATE0 + b] = keep_P[a][b];
+                }
+            }
+            ek->map_track = track;
         }
     }
 }
@@ -1363,6 +1385,7 @@ void puf_init(Env* env, Dict* kwargs) {
     env->fpv_obs_truth = (int)drone_kw(kwargs, "fpv_obs_truth", 0.0f);
     env->fpv_spawn_mode = (int)drone_kw(kwargs, "fpv_spawn_mode", 0.0f);
     env->fpv_hover_calib = (int)drone_kw(kwargs, "fpv_hover_calib", 0.0f);
+    env->fpv_map_persist = (int)drone_kw(kwargs, "fpv_map_persist", 0.0f);
     env->fpv_map_pos_err = drone_kw(kwargs, "fpv_map_pos_err", 0.0f);
     env->fpv_map_ang_err = drone_kw(kwargs, "fpv_map_ang_err", 0.0f);
     env->fpv_mount_err = drone_kw(kwargs, "fpv_mount_err", 0.0f);
