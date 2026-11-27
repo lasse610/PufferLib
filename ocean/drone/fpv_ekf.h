@@ -575,10 +575,24 @@ static inline void ekf_add_gate_jac(float h[2][EKF_DIM], int g) {
 
 // Dense scalar Kalman helpers (all states).
 static inline void ekf_Ph(float P[EKF_DIM][EKF_DIM], const float h[EKF_DIM], float Ph[EKF_DIM]) {
+    int nz[EKF_DIM], n = 0; // a corner touches ~10 of the states: use only those columns
+    for (int j = 0; j < EKF_DIM; j++) if (h[j] != 0.0f) nz[n++] = j;
     for (int i = 0; i < EKF_DIM; i++) {
         float acc = 0.0f;
-        for (int j = 0; j < EKF_DIM; j++) acc += P[i][j] * h[j];
+        for (int a = 0; a < n; a++) acc += P[i][nz[a]] * h[nz[a]];
         Ph[i] = acc;
+    }
+}
+// P -= Ph Ph^T / S (symmetric: compute the upper triangle and mirror).
+static inline void ekf_cov_update(float P[EKF_DIM][EKF_DIM], const float Ph[EKF_DIM], float invS) {
+    for (int i = 0; i < EKF_DIM; i++) {
+        float ki = Ph[i] * invS;
+        if (ki == 0.0f) continue;
+        for (int j = i; j < EKF_DIM; j++) {
+            float v = P[i][j] - ki * Ph[j];
+            P[i][j] = v;
+            P[j][i] = v;
+        }
     }
 }
 static inline float ekf_hPh(const float h[EKF_DIM], const float Ph[EKF_DIM]) {
@@ -642,11 +656,8 @@ static inline void ekf_update_cam(FpvEkf* e, const Target* gates, int num_gates,
                 float S = R_var + ekf_hPh(h_rows[r], Ph);
                 if (S < 1e-8f) continue;
                 float invS = 1.0f / S;
-                for (int i = 0; i < EKF_DIM; i++) {
-                    float Ki = Ph[i] * invS;
-                    dx_tot[i] += Ki * res_v[r];
-                    for (int j = 0; j < EKF_DIM; j++) e->P[i][j] -= Ki * Ph[j];
-                }
+                for (int i = 0; i < EKF_DIM; i++) dx_tot[i] += Ph[i] * invS * res_v[r];
+                ekf_cov_update(e->P, Ph, invS);
             }
             used++;
         }
@@ -783,11 +794,8 @@ static inline void ekf_update_cam_unlabeled(FpvEkf* e, const Target* gates, int 
             if (S < 1e-8f) continue;
             if (res_v[r] * res_v[r] / S > (e->blind_steps > 15 ? 25.0f : EKF_SCALAR_CHI2)) continue;
             float invS = 1.0f / S;
-            for (int i = 0; i < EKF_DIM; i++) {
-                float Ki = Ph[i] * invS;
-                dx_tot[i] += Ki * res_v[r];
-                for (int j = 0; j < EKF_DIM; j++) e->P[i][j] -= Ki * Ph[j];
-            }
+            for (int i = 0; i < EKF_DIM; i++) dx_tot[i] += Ph[i] * invS * res_v[r];
+            ekf_cov_update(e->P, Ph, invS);
             fused = 1;
         }
         if (!fused) continue;
@@ -1020,11 +1028,8 @@ static inline int ekf_fuse_quad(float P[EKF_DIM][EKF_DIM], float dx_tot[EKF_DIM]
             if (S < 1e-8f) continue;
             if (res_v[r] * res_v[r] / S > scalar_gate) continue;
             float invS = 1.0f / S;
-            for (int i = 0; i < EKF_DIM; i++) {
-                float Ki = Ph[i] * invS;
-                dx_tot[i] += Ki * res_v[r];
-                for (int jj = 0; jj < EKF_DIM; jj++) P[i][jj] -= Ki * Ph[jj];
-            }
+            for (int i = 0; i < EKF_DIM; i++) dx_tot[i] += Ph[i] * invS * res_v[r];
+            ekf_cov_update(P, Ph, invS);
             fused_any = 1;
         }
     }
