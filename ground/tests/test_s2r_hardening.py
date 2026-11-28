@@ -210,10 +210,11 @@ def test_run_fpv_end_to_end_mocked_crsf_and_capture():
         def reset(self): pass
         def step(self, obs): return np.zeros(4, np.float32), 0.0
 
-    # Subtest A: Healthy LQ=95, RSSI=-55 dBm + brief 20-tick 3.10V sag spike must NOT false-disarm!
-    link_ok = _MockLink(lambda i: (95, 3.10 if 60 <= i < 80 else 4.05))
+    # Subtest A: Healthy 2S Mobula8 (7.90V = 3.95V/cell), LQ=95, RSSI=-55 dBm + brief 20-tick 6.20V sag spike must NOT false-disarm!
+    link_ok = _MockLink(lambda i: (95, 6.20 if 60 <= i < 80 else 7.90))
     det_ok = _MockDet(cfg["gates"][g0])
     ctrl = SafetyController(cfg, _DummyPolicy(), det_ok, lib, link_ok, dry_run=False, show_gui=False)
+    assert ctrl.profile_id == 3 and ctrl.cells == 2
     # Run 60 ticks then request abort to prove pre-arm + GROUND_LOCK -> ARM_IDLE -> ANGLE_TAKEOFF work cleanly!
     orig_det = det_ok.detect
     def _det_step(frm, field="even"):
@@ -225,13 +226,13 @@ def test_run_fpv_end_to_end_mocked_crsf_and_capture():
     det_ok.detect = _det_step
     res = ctrl.run_flight(_MockCap(), target_laps=0, max_s=5.0, tick_sleep=False)
     ctrl.close()
-    assert res["end_reason"] != "critical_failsafe", f"False failsafe on healthy RSSI=-55 / brief sag: {res}"
+    assert res["end_reason"] != "critical_failsafe", f"False failsafe on healthy 2S RSSI=-55 / brief sag: {res}"
     assert res["final_phase"] == "ANGLE_TAKEOFF", f"Did not reach ANGLE_TAKEOFF: {res}"
     # Verify final sent frame is DISARMED (AUX1 == 1000, thr == 1000)!
     assert link_ok.sent[-1][4] < 1100 and link_ok.sent[-1][2] < 1100
 
     # Subtest B: Total RF loss (LQ == 0%) MUST trigger critical_failsafe and disarm cleanly!
-    link_lost = _MockLink(lambda i: (95, 4.05) if i < 20 else (0, 4.05))
+    link_lost = _MockLink(lambda i: (95, 7.90) if i < 20 else (0, 7.90))
     ctrl2 = SafetyController(cfg, _DummyPolicy(), _MockDet(cfg["gates"][g0]), lib, link_lost, dry_run=False, show_gui=False)
     res2 = ctrl2.run_flight(_MockCap(), target_laps=1, max_s=5.0, tick_sleep=False)
     ctrl2.close()

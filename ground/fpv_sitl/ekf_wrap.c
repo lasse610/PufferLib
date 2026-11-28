@@ -49,7 +49,7 @@ EkfHandle* ekf_api_new(int profile_id, int action_mode, float ctbr_max_thrust, f
     EkfHandle* h = (EkfHandle*)calloc(1, sizeof(EkfHandle));
     h->prof = DRONE_PROFILES[profile_id < NUM_DRONE_PROFILES ? profile_id : 1];
     h->action_mode = action_mode;
-    float kp = (profile_id == 2) ? 65.0f : ((profile_id == 1) ? 60.0f : 16.0f);
+    float kp = (profile_id == 2) ? 65.0f : ((profile_id >= 1) ? 60.0f : 16.0f);
     h->ccfg = (CtbrConfig){
         h->prof.mass, h->prof.ixx, h->prof.iyy, h->prof.izz, h->prof.arm_len,
         h->prof.k_thrust, h->prof.k_drag, h->prof.max_rpm,

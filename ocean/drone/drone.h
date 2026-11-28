@@ -54,8 +54,8 @@ typedef enum {
 
 // Default rate-controller gains per profile (see physics.h CTBR); tuned on step
 // responses: whoop ~60 ms to 90% with ~3% overshoot, Crazyflie ~240 ms (slow motors).
-static const float CTBR_DEFAULT_KP[NUM_DRONE_PROFILES] = {16.0f, 60.0f, 65.0f};
-static const float CTBR_DEFAULT_KD[NUM_DRONE_PROFILES] = {1.0f, 1.0f, 1.0f};
+static const float CTBR_DEFAULT_KP[NUM_DRONE_PROFILES] = {16.0f, 60.0f, 65.0f, 60.0f};
+static const float CTBR_DEFAULT_KD[NUM_DRONE_PROFILES] = {1.0f, 1.0f, 1.0f, 1.0f};
 
 typedef struct {
     float dist;

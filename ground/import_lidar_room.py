@@ -211,12 +211,13 @@ def main():
 
     track_cfg = {
         "drone": {
-            "profile_id": 2,
+            "profile_id": 3,
+            "cells": 2,
             "twr_cap": 2.6,
-            "hover_throttle": 0.32,
+            "hover_throttle": 0.28,
             "gamma": 2.0,
             "min_idle": 0.04,
-            "floor_z": 0.02,
+            "floor_z": 0.03,
             "crsf_delay_ticks": 5,
         },
         "camera": {

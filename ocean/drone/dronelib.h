@@ -134,6 +134,7 @@ typedef enum {
     PROFILE_CRAZYFLIE = 0,
     PROFILE_WHOOP75 = 1,
     PROFILE_WHOOP65 = 2,
+    PROFILE_MOBULA8 = 3,
 } DroneProfileId;
 
 // Field order: mass, ixx, iyy, izz, arm_len, k_thrust, k_ang_damp, k_drag, b_drag,
@@ -149,8 +150,12 @@ static const DroneProfile DRONE_PROFILES[] = {
     // ~25 g AUW with 300 mAh 1S LiHV, 32.5 mm arm, 0702 27000KV, 31 mm props, TWR ~4.5g).
     {0.025f, 8.0e-6f, 8.0e-6f, 1.4e-5f, 0.0325f, 1.25e-10f, 0.0f,
      0.005f, 0.018f, 48000.0f, 20.0f, 35.0f, 0.025f},
+    // PROFILE_MOBULA8: 85 mm 2S brushless tiny whoop (Happymodel Mobula8 V3, X14 G473 AIO:
+    // 42 g dry + 30 g 2S 550mAh = 72 g AUW, 42.5 mm arm, EX1103 11000KV, 2" Gemfan 2023-3, TWR ~4.5g).
+    {0.072f, 4.8e-5f, 4.8e-5f, 8.5e-5f, 0.0425f, 4.0e-10f, 0.0f,
+     0.008f, 0.045f, 45000.0f, 22.0f, 35.0f, 0.025f},
 };
-#define NUM_DRONE_PROFILES 3
+#define NUM_DRONE_PROFILES 4
 
 typedef struct {
     State state;

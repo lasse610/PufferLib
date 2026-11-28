@@ -456,12 +456,13 @@ class SafetyController:
         self.land_requested = False
 
         drone = cfg.get("drone", {})
-        self.profile_id = int(drone.get("profile_id", 2))  # default PROFILE_WHOOP65
+        self.profile_id = int(drone.get("profile_id", 3))  # default PROFILE_MOBULA8 (85mm 2S)
+        self.cells = max(1, int(drone.get("cells", 2)))
         self.twr_cap = float(drone.get("twr_cap", 2.6))
-        self.hover_throttle = float(drone.get("hover_throttle", 0.32))
+        self.hover_throttle = float(drone.get("hover_throttle", 0.28))
         self.gamma = float(drone.get("gamma", 2.0))
         self.min_idle = float(drone.get("min_idle", 0.04))
-        self.floor_z = float(drone.get("floor_z", 0.02))
+        self.floor_z = float(drone.get("floor_z", 0.03))
         self.cam_delay = int(np.clip(int(cfg.get("camera", {}).get("delay_ticks", 5)), 0, 16))
         self.crsf_delay = int(np.clip(int(drone.get("crsf_delay_ticks", 5)), 0, 16))
         self.cam_pitch_deg = float(cfg.get("camera", {}).get("pitch_deg", 20.0))
@@ -537,12 +538,13 @@ class SafetyController:
             yaw_align = float(((pad_yaw_map - bf_yaw0_flu) + math.pi) % (2.0 * math.pi) - math.pi)
             bat = self.link.telemetry.battery
             vbat0 = bat[0] if bat is not None else 0.0
-            if vbat0 > 0.1 and vbat0 < 3.65:
-                raise RuntimeError(f"PRE-ARM ABORT: 1S battery too low ({vbat0:.2f} V < 3.65 V).")
+            vcell0 = vbat0 / self.cells
+            if vbat0 > 0.1 and vcell0 < 3.65:
+                raise RuntimeError(f"PRE-ARM ABORT: {self.cells}S battery too low ({vbat0:.2f} V = {vcell0:.2f} V/cell < 3.65 V/cell).")
             ls = self.link.telemetry.link_stats
             if ls is not None and ls[0] < 50:
                 raise RuntimeError(f"PRE-ARM ABORT: ELRS Link Quality too low ({ls[0]}% < 50%).")
-            print(f"Pre-arm OK: vbat={vbat0:.2f}V, yaw_align={math.degrees(yaw_align):+.1f} deg", flush=True)
+            print(f"Pre-arm OK: vbat={vbat0:.2f}V ({self.cells}S), yaw_align={math.degrees(yaw_align):+.1f} deg", flush=True)
 
         init_p = np.ascontiguousarray([pad_xy[0], pad_xy[1], self.floor_z], dtype=np.float32)
         init_v = np.zeros(3, dtype=np.float32)
@@ -634,7 +636,7 @@ class SafetyController:
                 now = time.monotonic()
                 t_rel = now - t0_loop
                 # 1. Poll live CRSF downlink via link.telemetry (R2-C1: safe None guards + correct tuple indices!)
-                vbat, lq = 4.2, 100
+                vbat, lq = 4.15 * self.cells, 100
                 if self.link is not None:
                     self.link.poll_telemetry()
                     att = self.link.telemetry.attitude
@@ -655,11 +657,12 @@ class SafetyController:
                         lq = int(ls[0])
                         last_any_telem_t = max(last_any_telem_t, ls[3])
 
-                # 2. Live Safety Failsafes (debounced 1S sag + real LQ=0 detection + telemetry staleness + geofence!)
+                # 2. Live Safety Failsafes (per-cell debounced sag + real LQ=0 detection + telemetry staleness + geofence!)
                 blind_st = int(self.ekf_lib.ekf_api_blind_steps(self.ekf))
                 p_std = float(self.ekf_lib.ekf_api_pos_std(self.ekf))
-                crit_vbat_ticks = crit_vbat_ticks + 1 if vbat < 3.20 else 0
-                low_vbat_ticks = low_vbat_ticks + 1 if vbat < 3.45 else 0
+                vcell = vbat / self.cells
+                crit_vbat_ticks = crit_vbat_ticks + 1 if vcell < 3.20 else 0
+                low_vbat_ticks = low_vbat_ticks + 1 if vcell < 3.45 else 0
                 low_lq_ticks = low_lq_ticks + 1 if lq < 30 else 0
                 telem_stale = saw_telem and (now - last_any_telem_t > 1.5)
                 if crit_vbat_ticks >= 120 or low_lq_ticks >= 25 or telem_stale:
@@ -873,7 +876,7 @@ class SafetyController:
                         panel = hud.render(
                             last_vis_frm, dets, phase, t_disp, gates_passed,
                             ekf_state[0:3], ekf_state[3:6], float(ekf_state[10]),
-                            ekf_gidx.value, prox6=prox6, vbat=vbat, lq=lq,
+                            ekf_gidx.value, prox6=prox6, vbat=vbat, cells=self.cells, lq=lq,
                             ekf_metric_cm=p_std * 100.0, ekf_metric_label="EKF STD",
                             det_ms=last_det_ms,
                         )

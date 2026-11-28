@@ -113,7 +113,7 @@ class DigitalTwinHUD:
     def render(self, fpv_bgr: np.ndarray, dets: list, phase: str, t_race: float,
                gates_passed: int, ekf_pos: np.ndarray, ekf_vel: np.ndarray, ekf_yaw: float,
                ekf_gate_idx: int, prox6: np.ndarray | None = None,
-               vbat: float = 4.1, lq: int = 100, ekf_metric_cm: float = 0.0,
+               vbat: float = 8.2, cells: int = 2, lq: int = 100, ekf_metric_cm: float = 0.0,
                ekf_metric_label: str = "EKF STD", det_ms: float = 3.5) -> np.ndarray:
         ng = max(len(self.gates), 1)
         spd = float(np.linalg.norm(ekf_vel))
@@ -229,9 +229,10 @@ class DigitalTwinHUD:
 
         _bar("SPEED", f"{spd:4.2f} m/s", spd / 4.5, _speed_bgr(spd))
         _bar("ALTITUDE", f"{ekf_pos[2]:4.2f} m", ekf_pos[2] / 2.2, (230, 190, 60))
-        bat_f = (vbat - 3.30) / (4.35 - 3.30)
-        bat_c = (0, 220, 120) if vbat >= 3.60 else ((0, 185, 255) if vbat >= 3.40 else (40, 60, 255))
-        _bar("1S BATTERY", f"{vbat:4.2f} V", bat_f, bat_c)
+        vcell = vbat / max(cells, 1)
+        bat_f = (vcell - 3.30) / (4.20 - 3.30)
+        bat_c = (0, 220, 120) if vcell >= 3.60 else ((0, 185, 255) if vcell >= 3.40 else (40, 60, 255))
+        _bar(f"{cells}S BATTERY", f"{vbat:4.2f} V", bat_f, bat_c)
         _bar("ELRS LQ", f"{lq:3d} %", lq / 100.0, (0, 220, 160) if lq >= 70 else (40, 80, 255))
         _bar(ekf_metric_label, f"{ekf_metric_cm:4.1f} cm", 1.0 - min(ekf_metric_cm / 35.0, 1.0), (0, 230, 190))
         _bar("VISION CPU", f"{det_ms:4.1f} ms", det_ms / 10.0, (190, 140, 255))
