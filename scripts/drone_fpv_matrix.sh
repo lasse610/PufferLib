@@ -78,6 +78,12 @@ for name in "$@"; do
             # crisp F_s3-style signal + realistic 65mm quadratic drag band + mild gusts + EKF gate switch.
             args="$COMMON --env.obs_mode=2 --env.action_mode=1 --env.ctbr_max_thrust=2.6 --env.dr=0.12 --env.drag2_min=0.001 --env.drag2_max=0.008 --env.gust_std=0.06 --env.fpv_drone_radius=0.095 --env.thrust_scale_min=0.85 --env.thrust_scale_max=1.12 --env.thrust_drift=0.06 --env.thrust_curve_min=0.85 --env.thrust_curve_max=1.20 --env.rate_gain_dr=0.20 --env.rate_scale_dr=0.06 --env.cmd_lag_max=0.018 --env.ext_force_dr=0.06 --env.com_offset_max=0.002 --env.obs_latency_min=3 --env.obs_latency_max=5 --env.act_latency_min=1 --env.act_latency_max=2 --env.fpv_cam_pitch=20.0 --env.fpv_corner_noise=0.015 --env.fpv_drop_prob=0.05 --env.fpv_cam_hz=60.0 --env.fpv_spawn_mode=1 --env.fpv_ekf_gate_switch=1 --train.logstd_min=-1.6 --train.logstd_max=0.0 --train.learning_rate=0.0015"
             ;;
+        F11_bullseye_3ms)
+            # Hardware-first bullseye policy: dead-center gate reward (center_weight=0.65),
+            # controlled ~3.0 m/s cruise speed (vel_cap=3.0, 2.2g cap), tight +-25.5cm clearance,
+            # EKF gate switching, generic 65mm DR (zero MuJoCo-specific physics!).
+            args="$COMMON --env.obs_mode=2 --env.action_mode=1 --env.ctbr_max_thrust=2.2 --env.dr=0.12 --env.drag2_min=0.001 --env.drag2_max=0.007 --env.gust_std=0.05 --env.fpv_drone_radius=0.095 --env.fpv_center_weight=0.65 --env.fpv_vel_cap=3.0 --env.thrust_scale_min=0.85 --env.thrust_scale_max=1.12 --env.thrust_drift=0.06 --env.thrust_curve_min=0.85 --env.thrust_curve_max=1.20 --env.rate_gain_dr=0.20 --env.rate_scale_dr=0.06 --env.cmd_lag_max=0.018 --env.ext_force_dr=0.06 --env.com_offset_max=0.002 --env.obs_latency_min=3 --env.obs_latency_max=5 --env.act_latency_min=1 --env.act_latency_max=2 --env.fpv_cam_pitch=20.0 --env.fpv_corner_noise=0.015 --env.fpv_drop_prob=0.05 --env.fpv_cam_hz=60.0 --env.fpv_spawn_mode=1 --env.fpv_ekf_gate_switch=1 --train.logstd_min=-1.6 --train.logstd_max=0.0 --train.learning_rate=0.0015"
+            ;;
         *)
             echo "unknown config $name" >&2
             exit 1

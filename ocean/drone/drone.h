@@ -181,6 +181,8 @@ struct Env {
     float fpv_room_x, fpv_room_y, fpv_room_z;
     float fpv_gate_radius;
     float fpv_drone_radius;
+    float fpv_center_weight;
+    float fpv_vel_cap;
     int fpv_num_gates;
     float fpv_gate_reward;
     int fpv_horizon;
@@ -1286,6 +1288,8 @@ static void drone_fill_task_config(DroneEnv* env) {
         cfg->room_z = env->fpv_room_z;
         cfg->gate_radius = env->fpv_gate_radius;
         cfg->drone_radius = env->fpv_drone_radius;
+        cfg->center_weight = env->fpv_center_weight;
+        cfg->vel_cap = env->fpv_vel_cap;
         cfg->num_gates = env->fpv_num_gates;
         cfg->gate_reward = env->fpv_gate_reward;
         cfg->alpha_dist = env->race_alpha_dist;
@@ -1447,6 +1451,8 @@ void puf_init(Env* env, Dict* kwargs) {
     env->fpv_room_z = drone_kw(kwargs, "fpv_room_z", 2.5f);
     env->fpv_gate_radius = drone_kw(kwargs, "fpv_gate_radius", 0.35f);
     env->fpv_drone_radius = drone_kw(kwargs, "fpv_drone_radius", 0.05f);
+    env->fpv_center_weight = drone_kw(kwargs, "fpv_center_weight", 0.0f);
+    env->fpv_vel_cap = drone_kw(kwargs, "fpv_vel_cap", 0.0f);
     env->fpv_num_gates = (int)drone_kw(kwargs, "fpv_num_gates", 6.0f);
     env->fpv_gate_reward = drone_kw(kwargs, "fpv_gate_reward", 4.0f);
     env->fpv_horizon = (int)drone_kw(kwargs, "fpv_horizon", 1500.0f);

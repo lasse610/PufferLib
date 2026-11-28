@@ -60,7 +60,7 @@ class CnnGateDetector:
         for g in range(6):
             peaks = _extract_peaks(hm[g], thresh=self.conf_thresh, max_k=4)
             n = len(peaks)
-            if n < 2:
+            if n < 3:
                 continue
             pts = np.array([[p[0], p[1]] for p in peaks], dtype=np.float32)
             confs = [p[2] for p in peaks]

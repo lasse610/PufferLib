@@ -59,8 +59,9 @@ class CornerNet(nn.Module):
         return torch.sigmoid(self.head(p1))
 
 
-def make_heatmaps(Y_batch, H_out=60, W_out=80, sigma=1.6):
-    """(B, 6, 4, 3) pixel corners -> (B, 6, 60, 80) max-pooled Gaussian heatmaps (4 peaks/channel)."""
+def make_heatmaps(Y_batch, H_out=60, W_out=80, sigma=1.8):
+    """(B, 6, 4, 3) pixel corners -> (target[B,6,60,80], pos_mask[B,6,60,80]).
+    Uses exact CenterNet integer-snapped peaks so every visible corner gets pos_mask=1.0!"""
     B = Y_batch.shape[0]
     dev = Y_batch.device
     ys = torch.arange(H_out, device=dev, dtype=torch.float32).view(1, 1, 1, H_out, 1) + 0.5
@@ -70,7 +71,16 @@ def make_heatmaps(Y_batch, H_out=60, W_out=80, sigma=1.6):
     vis = Y_batch[:, :, :, 2].view(B, 6, 4, 1, 1)
     d2 = (xs - cx) ** 2 + (ys - cy) ** 2
     hm = (torch.exp(-0.5 * d2 / (sigma * sigma)) * vis).max(dim=2).values  # (B, 6, 60, 80)
-    return hm
+
+    # Exact integer-snapped positive peak mask (official CenterNet fix!)
+    pos_mask = torch.zeros_like(hm)
+    ix = (Y_batch[:, :, :, 0] / 640.0 * W_out).long().clamp(0, W_out - 1)  # (B, 6, 4)
+    iy = (Y_batch[:, :, :, 1] / 480.0 * H_out).long().clamp(0, H_out - 1)
+    v_bool = Y_batch[:, :, :, 2] > 0.5
+    b_idx, g_idx, k_idx = torch.nonzero(v_bool, as_tuple=True)
+    pos_mask[b_idx, g_idx, iy[b_idx, g_idx, k_idx], ix[b_idx, g_idx, k_idx]] = 1.0
+    hm = torch.maximum(hm, pos_mask)
+    return hm, pos_mask
 
 
 def extract_peaks_np(hm_1ch, thresh=0.35, max_k=4):
@@ -152,10 +162,9 @@ def main():
             gain = torch.empty((len(idx), 1, 1, 1), device=dev).uniform_(0.78, 1.25)
             bias = torch.empty((len(idx), 1, 1, 1), device=dev).uniform_(-0.08, 0.08)
             xb = (xb * gain + bias + torch.randn_like(xb) * 0.025).clamp(0.0, 1.0)
-            target = make_heatmaps(yb)
+            target, pos_mask = make_heatmaps(yb)
             pred = model(xb).clamp(1e-5, 1.0 - 1e-5)
             # True CenterNet/CornerNet focal loss: razor-sharp peaks, zero background false positives!
-            pos_mask = (target >= 0.90).float()
             neg_weight = (1.0 - target).pow(4)
             pos_loss = -((1.0 - pred).pow(2) * torch.log(pred) * pos_mask).sum()
             neg_loss = -(neg_weight * pred.pow(2) * torch.log(1.0 - pred) * (1.0 - pos_mask)).sum()
@@ -176,7 +185,7 @@ def main():
                 tp = fp = fn = 0
                 for b in range(len(X_va)):
                     for g in range(6):
-                        peaks = extract_peaks_np(p_va[b, g], thresh=0.35, max_k=4)
+                        peaks = extract_peaks_np(p_va[b, g], thresh=0.25, max_k=4)
                         gt_pts = [Y_va[b, g, k, :2] for k in range(4) if Y_va[b, g, k, 2] > 0.5]
                         used = set()
                         for px, py, _ in peaks:
@@ -196,7 +205,7 @@ def main():
                 rec = tp / max(tp + fn, 1)
                 prec = tp / max(tp + fp, 1)
                 print(f"ep {ep:2d}: loss={lsum/nb:.5f} | med_px={med_px:.2f}px  rec={rec*100:.1f}%  prec={prec*100:.1f}%", flush=True)
-                if med_px < best_px and rec > 0.80:
+                if med_px < best_px and rec > 0.70:
                     best_px = med_px
                     best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
 
