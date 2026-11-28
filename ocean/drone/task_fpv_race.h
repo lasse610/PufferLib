@@ -11,6 +11,7 @@
 typedef struct {
     float room_x, room_y, room_z;
     float gate_radius;      // half-width / half-height of the square opening (m)
+    float drone_radius;     // collision clearance radius (m, default 0.05; raise to 0.085 for safety margin!)
     int num_gates;
     float gate_reward;
     float alpha_dist;
@@ -92,7 +93,7 @@ static inline bool fpv_room_crashed(const FpvRaceConfig* c, Vec3 p) {
 
 // Square gate crossing check: +1 = clean pass through opening in valid direction,
 // -1 = hit the gate frame (or flew through backwards), 0 = did not cross plane.
-static inline int fpv_check_gate(Vec3 pos, Vec3 prev_pos, const Target* gate) {
+static inline int fpv_check_gate(Vec3 pos, Vec3 prev_pos, const Target* gate, float drone_r) {
     float prev_dot = dot3(sub3(prev_pos, gate->pos), gate->normal);
     float new_dot = dot3(sub3(pos, gate->pos), gate->normal);
     bool valid_dir = (prev_dot < 0.0f && new_dot >= 0.0f);
@@ -111,7 +112,7 @@ static inline int fpv_check_gate(Vec3 pos, Vec3 prev_pos, const Target* gate) {
     float lx = fabsf(dot3(rel, right));
     float ly = fabsf(dot3(rel, up));
 
-    float clear = gate->radius - FPV_DRONE_RADIUS;
+    float clear = gate->radius - drone_r;
     float outer = gate->radius + FPV_FRAME_OUTER;
     if (valid_dir && lx < clear && ly < clear) return 1;
     if (lx < outer && ly < outer) return -1;
@@ -311,7 +312,7 @@ static float fpv_race_reward(DroneEnv* env, Drone* agent, int idx, StepCache* ca
     }
 
     float reward = c->alpha_dist * (cache->prev_dist - cache->dist);
-    int res = fpv_check_gate(agent->state.pos, agent->prev_pos, &s->gates[s->gate_idx[idx]]);
+    int res = fpv_check_gate(agent->state.pos, agent->prev_pos, &s->gates[s->gate_idx[idx]], c->drone_radius);
     if (res == 1) {
         s->gates_passed[idx]++;
         s->gate_idx[idx] = (s->gate_idx[idx] + 1) % c->num_gates;

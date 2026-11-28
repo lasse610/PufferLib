@@ -26,6 +26,7 @@ sys.path.insert(0, str(GROUND))
 
 from fpv_sitl.analog_render import GATE_BGR, TAN_HFOV2, TAN_VFOV2  # noqa: E402
 from fpv_sitl.detector import GateCornerDetector  # noqa: E402
+from mujoco_sitl.cnn_detector import CnnGateDetector  # noqa: E402
 from fpv_sitl.run_sitl import (  # noqa: E402
     _check_gate_cross,
     _gen_track,
@@ -47,14 +48,18 @@ def _px_to_ekf_norm(px_corners):
 
 
 def run_mujoco_episode(seed, policy, ekf_lib, twr_cap=2.8, duration_s=12.0,
-                       takeoff_s=1.5, crsf_hz=25.0, save_snap=False):
+                       takeoff_s=1.5, crsf_hz=25.0, hard_lighting=False,
+                       detector_kind="hsv", onnx_path=None, cnn_thresh=0.26, save_snap=False):
     rng = np.random.default_rng(seed)
     room = (7.0, 6.0, 2.5)
     gates_true, gates_map = _gen_track(rng, room=room, map_pos_err=0.03, map_ang_err_deg=2.0, gate_roll_err_deg=1.5)
 
-    world = MuJoCoWhoopWorld(gates_true, seed=int(seed + 3000), room=room, analog_fx=True)
-    # Use our exact CPU detector (k_nom=0 since MuJoCo camera is pinhole; re-project with FX_NOM/FY_NOM)
-    detector = GateCornerDetector(k_nom=0.0, min_area_half=90, sat_min=110, val_min=120)
+    world = MuJoCoWhoopWorld(gates_true, seed=int(seed + 3000), room=room,
+                             analog_fx=True, hard_lighting=hard_lighting)
+    if detector_kind == "cnn":
+        detector = CnnGateDetector(onnx_path, conf_thresh=cnn_thresh)
+    else:
+        detector = GateCornerDetector(k_nom=0.0, min_area_half=90, sat_min=110, val_min=120)
 
     # Spawn stationary on the apartment floor facing Gate 0
     g0 = 0
@@ -126,6 +131,7 @@ def run_mujoco_episode(seed, policy, ekf_lib, twr_cap=2.8, duration_s=12.0,
     crash_reason = "timeout"
     ekf_errs, speeds, det_ms_list = [], [], []
     snaps_fpv, snaps_spec = [], []
+    snap_targets = [60, 180, 300]
 
     for tick in range(n_ticks):
         t_s = tick * 0.01
@@ -254,7 +260,8 @@ def run_mujoco_episode(seed, policy, ekf_lib, twr_cap=2.8, duration_s=12.0,
             ekf_errs.append(perr)
 
         rtick = tick - takeoff_ticks
-        if save_snap and arrived_frame is not None and rtick in (60, 220, 420):
+        if save_snap and arrived_frame is not None and snap_targets and rtick >= snap_targets[0]:
+            snap_targets.pop(0)
             vis = arrived_frame.copy()
             for _, val_d, cid_d, px_c in dets:
                 ipts = np.round(px_c).astype(np.int32)
@@ -297,6 +304,10 @@ def main():
     ap.add_argument("--episodes", type=int, default=10)
     ap.add_argument("--duration", type=float, default=12.0)
     ap.add_argument("--seed0", type=int, default=7000)
+    ap.add_argument("--hard-lighting", action="store_true", help="bright sunlit apartment + blown-out white LED cores + colored posters/rugs")
+    ap.add_argument("--detector", choices=["hsv", "cnn"], default="hsv")
+    ap.add_argument("--onnx", default=str(Path(__file__).resolve().parent / "corner_net.onnx"))
+    ap.add_argument("--cnn-thresh", type=float, default=0.26)
     ap.add_argument("--save-frames", default="/private/var/folders/c5/53f9jh794xb4gmr2mb02brsc0000gn/T/opencode/mujoco_fpv_frames.png")
     args = ap.parse_args()
 
@@ -307,7 +318,9 @@ def main():
     best_snaps = None
     for k in range(args.episodes):
         r = run_mujoco_episode(args.seed0 + k, policy, ekf_lib, twr_cap=args.twr_cap,
-                               duration_s=args.duration, save_snap=(best_snaps is None))
+                               duration_s=args.duration, hard_lighting=args.hard_lighting,
+                               detector_kind=args.detector, onnx_path=args.onnx,
+                               cnn_thresh=args.cnn_thresh, save_snap=(best_snaps is None))
         if len(r["snaps_fpv"]) >= 3 and best_snaps is None:
             best_snaps = (r["snaps_fpv"][:3], r["snaps_spec"][:3])
         results.append(r)

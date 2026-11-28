@@ -50,7 +50,8 @@ def _mat_to_quat_wxyz(R):
 
 
 def build_apartment_xml(gates_true, room=(7.0, 6.0, 2.5), mass=0.030, inertia=(1.5e-5, 1.5e-5, 2.6e-5),
-                        com_off=(0.0, 0.0, 0.0), cam_pitch_deg=20.0, mount_yaw_deg=0.0, mount_roll_deg=0.0):
+                        com_off=(0.0, 0.0, 0.0), cam_pitch_deg=20.0, mount_yaw_deg=0.0, mount_roll_deg=0.0,
+                        hard_lighting=False):
     hx, hy, hz = 0.5 * room[0], 0.5 * room[1], room[2]
 
     # Compute onboard camera xyaxes in MuJoCo body FLU frame:
@@ -98,35 +99,53 @@ def build_apartment_xml(gates_true, room=(7.0, 6.0, 2.5), mass=0.030, inertia=(1
                     f'contype="0" conaffinity="0"/>'
                 )
 
+    wall_rgb = "0.66 0.65 0.62 1.0" if hard_lighting else "0.28 0.29 0.31 1.0"
+    amb_rgb = "0.52 0.52 0.50" if hard_lighting else "0.18 0.19 0.21"
+    diff_rgb = "0.68 0.66 0.62" if hard_lighting else "0.35 0.35 0.35"
+    ceil_rgb = "0.72 0.72 0.70 1" if hard_lighting else "0.24 0.24 0.26 1"
+    floor_rgb1 = "0.52 0.38 0.26" if hard_lighting else "0.24 0.17 0.12"
+    floor_rgb2 = "0.45 0.32 0.22" if hard_lighting else "0.20 0.14 0.10"
+    extra_clutter = ""
+    if hard_lighting:
+        # Bright colored posters, green plant, bright colored rugs/cushions (HSV nightmares!)
+        extra_clutter = f"""
+    <geom name="poster_red" type="box" pos="{hx - 0.015:.3f} -2.1 1.55" size="0.01 0.32 0.32" rgba="0.92 0.12 0.12 1" contype="0" conaffinity="0"/>
+    <geom name="poster_grn" type="box" pos="{-hx + 0.015:.3f} 0.4 1.50" size="0.01 0.30 0.30" rgba="0.15 0.88 0.18 1" contype="0" conaffinity="0"/>
+    <geom name="poster_blu" type="box" pos="1.5 {hy - 0.015:.3f} 1.55" size="0.34 0.01 0.28" rgba="0.12 0.28 0.94 1" contype="0" conaffinity="0"/>
+    <geom name="poster_yel" type="box" pos="-1.7 {-hy + 0.015:.3f} 1.50" size="0.32 0.01 0.30" rgba="0.95 0.86 0.10 1" contype="0" conaffinity="0"/>
+    <geom name="rug_cyn" type="box" pos="0.0 0.0 0.005" size="0.95 0.70 0.005" rgba="0.18 0.75 0.82 1" contype="0" conaffinity="0"/>
+"""
+
     xml = f"""<mujoco model="apartment_whoop">
   <option timestep="0.002" integrator="RK4" gravity="0 0 -9.81"/>
   <visual>
     <global offwidth="{W}" offheight="{H}"/>
-    <headlight ambient="0.18 0.19 0.21" diffuse="0.35 0.35 0.35" specular="0.2 0.2 0.2"/>
+    <headlight ambient="{amb_rgb}" diffuse="{diff_rgb}" specular="0.25 0.25 0.25"/>
     <quality shadowsize="1024"/>
   </visual>
   <asset>
-    <texture name="wood_tex" type="2d" builtin="checker" rgb1="0.24 0.17 0.12" rgb2="0.20 0.14 0.10" width="256" height="256"/>
+    <texture name="wood_tex" type="2d" builtin="checker" rgb1="{floor_rgb1}" rgb2="{floor_rgb2}" width="256" height="256"/>
     <material name="wood_floor" texture="wood_tex" texrepeat="12 10" reflectance="0.38" shininess="0.6" specular="0.5"/>
-    <material name="wall_mat" rgba="0.28 0.29 0.31 1.0" reflectance="0.02" shininess="0.1"/>
+    <material name="wall_mat" rgba="{wall_rgb}" reflectance="0.02" shininess="0.1"/>
     <material name="led_mat" emission="0.95" specular="0.1" shininess="0.1"/>
-    <material name="window_mat" rgba="0.82 0.88 0.96 1.0" emission="0.65"/>
+    <material name="window_mat" rgba="0.94 0.96 1.00 1.0" emission="0.85"/>
     <material name="sofa_mat" rgba="0.22 0.25 0.32 1.0"/>
-    <material name="cushion_r" rgba="0.55 0.18 0.18 1.0"/>
-    <material name="cushion_y" rgba="0.58 0.50 0.18 1.0"/>
-    <material name="table_mat" rgba="0.30 0.21 0.14 1.0"/>
+    <material name="cushion_r" rgba="0.82 0.15 0.15 1.0"/>
+    <material name="cushion_y" rgba="0.88 0.78 0.14 1.0"/>
+    <material name="table_mat" rgba="0.38 0.27 0.18 1.0"/>
   </asset>
   <worldbody>
-    <light pos="0 0 2.38" dir="0 0 -1" diffuse="0.55 0.54 0.50" specular="0.25 0.25 0.25" castshadow="true"/>
-    <light pos="2.0 1.5 2.2" dir="-0.5 -0.3 -1" diffuse="0.30 0.30 0.32"/>
+    <light pos="0 0 2.38" dir="0 0 -1" diffuse="0.72 0.70 0.66" specular="0.30 0.30 0.30" castshadow="true"/>
+    <light pos="2.0 1.5 2.2" dir="-0.5 -0.3 -1" diffuse="0.45 0.45 0.48"/>
 
     <!-- Room enclosure: glossy hardwood floor, ceiling, 4 walls -->
     <geom name="floor" type="plane" pos="0 0 0" size="{hx} {hy} 0.1" material="wood_floor"/>
-    <geom name="ceiling" type="box" pos="0 0 {hz + 0.05:.3f}" size="{hx} {hy} 0.05" rgba="0.24 0.24 0.26 1"/>
+    <geom name="ceiling" type="box" pos="0 0 {hz + 0.05:.3f}" size="{hx} {hy} 0.05" rgba="{ceil_rgb}"/>
     <geom name="wall_px" type="box" pos="{hx + 0.05:.3f} 0 {0.5*hz:.3f}" size="0.05 {hy} {0.5*hz:.3f}" material="wall_mat"/>
     <geom name="wall_nx" type="box" pos="{-hx - 0.05:.3f} 0 {0.5*hz:.3f}" size="0.05 {hy} {0.5*hz:.3f}" material="wall_mat"/>
     <geom name="wall_py" type="box" pos="0 {hy + 0.05:.3f} {0.5*hz:.3f}" size="{hx} 0.05 {0.5*hz:.3f}" material="wall_mat"/>
     <geom name="wall_ny" type="box" pos="0 {-hy - 0.05:.3f} {0.5*hz:.3f}" size="{hx} 0.05 {0.5*hz:.3f}" material="wall_mat"/>
+    {extra_clutter}
 
     <!-- Sunlit apartment windows (bright daylight clutter!) -->
     <geom name="win_1" type="box" pos="{hx - 0.01:.3f} 0.9 1.45" size="0.015 0.65 0.55" material="window_mat" contype="0" conaffinity="0"/>
@@ -171,15 +190,17 @@ def build_apartment_xml(gates_true, room=(7.0, 6.0, 2.5), mass=0.030, inertia=(1
 class MuJoCoWhoopWorld:
     """Black-box MuJoCo tinywhoop simulator with hidden real-world aerodynamics & PBR camera."""
 
-    def __init__(self, gates_true, seed=0, room=(7.0, 6.0, 2.5), analog_fx=True):
+    def __init__(self, gates_true, seed=0, room=(7.0, 6.0, 2.5), analog_fx=True, hard_lighting=False):
         self.rng = np.random.default_rng(seed)
         self.room = room
         self.gates_true = gates_true
         self.analog_fx = analog_fx
+        self.hard_lighting = hard_lighting
 
         # Hidden airframe physics (unknown to our EKF & policy!)
         self.mass = 0.030 * float(self.rng.uniform(0.90, 1.10))
         self.inertia = np.array([1.5e-5, 1.5e-5, 2.6e-5]) * self.rng.uniform(0.88, 1.12, 3)
+        self.inertia[2] = min(self.inertia[2], 0.95 * (self.inertia[0] + self.inertia[1]))
         self.com_off = self.rng.uniform(-0.002, 0.002, 3)
         self.arm_len = 0.0375 * float(self.rng.uniform(0.95, 1.05))
         self.k_thrust = 1.38e-10 * float(self.rng.uniform(0.90, 1.10))
@@ -216,6 +237,7 @@ class MuJoCoWhoopWorld:
             gates_true, room=room, mass=self.mass, inertia=self.inertia,
             com_off=self.com_off, cam_pitch_deg=self.cam_pitch_true,
             mount_yaw_deg=self.mount_yaw_true, mount_roll_deg=self.mount_roll_true,
+            hard_lighting=hard_lighting,
         )
         self.model = mujoco.MjModel.from_xml_string(xml)
         self.data = mujoco.MjData(self.model)
@@ -350,10 +372,18 @@ class MuJoCoWhoopWorld:
         if not self.analog_fx:
             return img
 
-        # 1. Optical bloom around bright LEDs + slight auto-exposure highlight lift
+        # 1. Optical bloom around bright LEDs + realistic auto-exposure highlight blow-out
+        # (in hard_lighting mode, cheap analog AE blows bright LED cores toward pure white!)
         bright = np.where(img > 165, img, 0).astype(np.uint8)
-        bloom = cv2.GaussianBlur(bright, (0, 0), 3.5)
-        img = cv2.addWeighted(img, 1.0, bloom, 0.45, 0)
+        bloom = cv2.GaussianBlur(bright, (0, 0), 4.0)
+        if self.hard_lighting:
+            # Blow out bright LED cores toward white (destroys naive HSV saturation masks!)
+            max_c = img.max(axis=2, keepdims=True).astype(np.float32)
+            over = np.clip((max_c - 185.0) / 70.0, 0.0, 1.0)
+            img = np.clip(img.astype(np.float32) * (1.0 - 0.72 * over) + 255.0 * (0.72 * over), 0, 255).astype(np.uint8)
+            img = cv2.addWeighted(img, 1.0, bloom, 0.55, 0)
+        else:
+            img = cv2.addWeighted(img, 1.0, bloom, 0.45, 0)
 
         # 2. Angular-rate motion blur
         w_mag = float(np.linalg.norm(omega))
