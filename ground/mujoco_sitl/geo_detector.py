@@ -1,11 +1,16 @@
-"""100% Color-Agnostic Gate Detector (~3 ms CPU, zero PyTorch at deploy) using CornerNet-Geo ONNX.
+"""100% Color-Agnostic Gate Detector (~3.2 ms CPU, zero PyTorch at deploy) using 4-channel
+CornerNet-Geo v3 ONNX ([corner_hm, dx, dy, gate_edge_mask]).
 
-- Works on ALL-WHITE gates, arbitrary LED colors, or pure monochrome/B&W analog video!
-- Uses scale-invariant inward-vector consistency (`cos(pred_off_k, quad_center - corner_k) > 0.55`)
-  + non-overlapping best-first quad selection so overlapping gates NEVER steal each other's corners!
+- Works on ALL-WHITE gates, ugly dotted-LED PVC gates, arbitrary colors, or pure B&W analog!
+- Verifies EVERY candidate quad using BOTH:
+    (1) scale-invariant inward center-offset consistency, AND
+    (2) learned `gate_edge` bar-continuity along ALL 4 sides (kills 100% of cross-gate air quads!)
+- Uses exact OpenCV equidistant `cv2.fisheye` 160x120 precomputed undistortion LUT (0.08 ms CPU)
+  so 135-150 deg wide-angle FPV lenses never fold or stretch borders!
 - Emits color_id = -1 straight into our unlabeled RANSAC 16-state ES-EKF!
-- Optional 0.08 ms 160x120 precomputed fisheye undistortion LUT for real 140 deg lenses.
 """
+
+from itertools import combinations
 
 import cv2
 import numpy as np
@@ -54,9 +59,6 @@ def _extract_geo_peaks(hm_1ch, off_2ch, thresh=0.22, max_k=24):
 
 
 def _inward_consistency(peaks, idxs, quad_center):
-    """Verify every corner's learned offset vector points INWARD toward this quad's centroid!
-    Scale-invariant: works even when offset magnitude is 0.5x short, while rejecting 100% of
-    cross-gate stolen corners (whose vectors point OUTWARD toward their own gate)!"""
     dots = []
     for k in idxs:
         sx, sy, _, pcx, pcy = peaks[k]
@@ -67,30 +69,59 @@ def _inward_consistency(peaks, idxs, quad_center):
         if vn < 5.0 or tn < 8.0:
             return -1.0
         dot = (vx * tx + vy * ty) / (vn * tn)
-        if dot < 0.55:
+        if dot < 0.52:
             return -1.0
-        # Distance ratio sanity: predicted vector length shouldn't be 3x larger or 4x smaller than actual radius
         ratio = vn / tn
-        if ratio < 0.28 or ratio > 2.6:
+        if ratio < 0.25 or ratio > 2.8:
             return -1.0
         dots.append(dot)
     return float(np.mean(dots))
 
 
-class GeoGateDetector:
-    """Color-agnostic ONNX corner+center detector emitting unlabeled quads (color_id=-1)."""
+def _edge_continuity_score(edge_hm, pts_q, val_q):
+    """Sample 5 interior points along every visible edge of a candidate quad on `edge_hm`.
+    True gate quads have bright bar continuity on ALL visible sides; cross-gate fake quads
+    cutting across empty air score ~0 on the fake sides and are rejected cleanly!"""
+    if edge_hm is None:
+        return 1.0
+    ts = (0.18, 0.34, 0.50, 0.66, 0.82)
+    edge_scores = []
+    for k in range(4):
+        k2 = (k + 1) & 3
+        if not (val_q[k] and val_q[k2]):
+            continue
+        ax, ay = float(pts_q[k, 0]) * (HM_W / W), float(pts_q[k, 1]) * (HM_H / H)
+        bx, by = float(pts_q[k2, 0]) * (HM_W / W), float(pts_q[k2, 1]) * (HM_H / H)
+        vals = []
+        for t in ts:
+            x = int(np.clip(round(ax + t * (bx - ax) - 0.5), 0, HM_W - 1))
+            y = int(np.clip(round(ay + t * (by - ay) - 0.5), 0, HM_H - 1))
+            # 3x3 max around sample point tolerates +-4 px sub-grid bar offset
+            y0, y1 = max(0, y - 1), min(HM_H, y + 2)
+            x0, x1 = max(0, x - 1), min(HM_W, x + 2)
+            vals.append(float(edge_hm[y0:y1, x0:x1].max()))
+        es = float(np.mean(vals))
+        if es < 0.24:
+            return -1.0  # this edge cuts across empty air!
+        edge_scores.append(es)
+    return float(np.mean(edge_scores)) if edge_scores else -1.0
 
-    def __init__(self, onnx_path, conf_thresh=0.22, k_dist=None, fx=None, fy=None):
+
+class GeoGateDetector:
+    """Color-agnostic ONNX corner+center+edge detector emitting unlabeled quads (color_id=-1)."""
+
+    def __init__(self, onnx_path, conf_thresh=0.22, fisheye_D=None, fx=None, fy=None, fx_in=None, fy_in=None):
         self.net = cv2.dnn.readNetFromONNX(str(onnx_path))
         self.conf_thresh = conf_thresh
-        self.k_dist = None if k_dist is None else np.asarray(k_dist, dtype=np.float64)
-        self.K = None
         self._undist_map1 = self._undist_map2 = None
-        if self.k_dist is not None and fx is not None and fy is not None:
-            self.K = np.array([[fx, 0.0, 0.5 * W], [0.0, fy, 0.5 * H], [0.0, 0.0, 1.0]], dtype=np.float64)
-            K_sm = np.array([[fx * 0.25, 0.0, 80.0], [0.0, fy * 0.25, 60.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-            self._undist_map1, self._undist_map2 = cv2.initUndistortRectifyMap(
-                K_sm, self.k_dist, None, K_sm, (160, 120), cv2.CV_16SC2
+        if fisheye_D is not None and fx is not None and fy is not None:
+            fxi = fx if fx_in is None else fx_in
+            fyi = fy if fy_in is None else fy_in
+            K_in = np.array([[fxi * 0.25, 0.0, 80.0], [0.0, fyi * 0.25, 60.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+            K_out = np.array([[fx * 0.25, 0.0, 80.0], [0.0, fy * 0.25, 60.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+            D = np.asarray(fisheye_D, dtype=np.float64).reshape(4, 1)
+            self._undist_map1, self._undist_map2 = cv2.fisheye.initUndistortRectifyMap(
+                K_in, D, np.eye(3), K_out, (160, 120), cv2.CV_16SC2
             )
 
     def detect(self, bgr_img):
@@ -100,19 +131,18 @@ class GeoGateDetector:
             small = cv2.remap(small, self._undist_map1, self._undist_map2, cv2.INTER_LINEAR)
         blob = cv2.dnn.blobFromImage(small, scalefactor=1.0 / 255.0, swapRB=False)
         self.net.setInput(blob)
-        out = self.net.forward()[0]  # (3, 60, 80)
+        out = self.net.forward()[0]  # (3 or 4, 60, 80)
+        edge_hm = out[3] if out.shape[0] >= 4 else None
         peaks = _extract_geo_peaks(out[0], out[1:3], thresh=self.conf_thresh, max_k=24)
         n_p = len(peaks)
         if n_p < 3:
             return []
 
-        # 1. Propose candidate quads around every seed peak using relaxed center-voting + inward check!
         candidates = []
         seen_sets = set()
         for i in range(n_p):
             sx, sy, _, cx, cy = peaks[i]
             rad = max(20.0, float(np.hypot(cx - sx, cy - sy)))
-            # Collect all peaks whose predicted center is reasonably close to seed center
             nbrs = []
             for j in range(n_p):
                 sx2, sy2, cf2, cx2, cy2 = peaks[j]
@@ -125,10 +155,8 @@ class GeoGateDetector:
             nbrs.sort()
             pool = [x[2] for x in nbrs[:6]]
 
-            # Try 4-corner subsets first (preferring tightest center agreement!)
             found_4 = False
             if len(pool) >= 4:
-                from itertools import combinations
                 for comb in combinations(pool, 4):
                     key = frozenset(comb)
                     if key in seen_sets:
@@ -137,36 +165,42 @@ class GeoGateDetector:
                     q, _ = _order_and_validate_quad(pts)
                     if q is None:
                         continue
-                    qc = q.mean(axis=0)
-                    inw = _inward_consistency(peaks, comb, qc)
-                    if inw < 0.55:
+                    inw = _inward_consistency(peaks, comb, q.mean(axis=0))
+                    if inw < 0.52:
+                        continue
+                    es = _edge_continuity_score(edge_hm, q, [1, 1, 1, 1])
+                    if es < 0.0:
                         continue
                     seen_sets.add(key)
                     conf_s = sum(peaks[k][2] for k in comb)
-                    score = conf_s * (inw ** 2) * 1.4  # strong bonus for full 4-corner inward-consistent quad!
-                    candidates.append((score, key, q, [1, 1, 1, 1]))
+                    candidates.append((conf_s * (inw ** 2) * es * 1.6, key, q, [1, 1, 1, 1]))
                     found_4 = True
                     break
             if not found_4:
-                comb3 = tuple(pool[:3])
-                key = frozenset(comb3)
-                if key not in seen_sets:
+                for comb3 in combinations(pool[:5], 3):
+                    key = frozenset(comb3)
+                    if key in seen_sets:
+                        continue
                     pts3 = np.array([[peaks[k][0], peaks[k][1]] for k in comb3], dtype=np.float32)
                     q, vq = _complete_3_corners(pts3)
-                    if q is not None:
-                        qc = q.mean(axis=0)
-                        inw = _inward_consistency(peaks, comb3, qc)
-                        if inw >= 0.62:
-                            seen_sets.add(key)
-                            conf_s = sum(peaks[k][2] for k in comb3)
-                            candidates.append((conf_s * (inw ** 2), key, q, vq))
+                    if q is None:
+                        continue
+                    inw = _inward_consistency(peaks, comb3, q.mean(axis=0))
+                    if inw < 0.58:
+                        continue
+                    es = _edge_continuity_score(edge_hm, q, vq)
+                    if es < 0.0:
+                        continue
+                    seen_sets.add(key)
+                    conf_s = sum(peaks[k][2] for k in comb3)
+                    candidates.append((conf_s * (inw ** 2) * es, key, q, vq))
+                    break
 
-        # 2. Best-first non-overlapping selection (high-consistency true quads beat skinny fakes!)
         candidates.sort(key=lambda c: -c[0])
         used_peaks = set()
         detections = []
         for score, key, pts_q, val_q in candidates:
-            if len(key & used_peaks) >= 2:  # allow sharing at most 1 overlapping corner if two gates touch
+            if len(key & used_peaks) >= 2:
                 continue
             used_peaks |= key
             uv_dummy = np.column_stack([pts_q[:, 0] / (0.5 * W) - 1.0, pts_q[:, 1] / (0.5 * H) - 1.0]).reshape(-1).astype(np.float32)

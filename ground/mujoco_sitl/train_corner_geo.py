@@ -26,7 +26,7 @@ from train_corner_cnn import ConvBNReLU, DSResBlock
 
 
 class CornerNetGeo(nn.Module):
-    """3-channel color-agnostic FPN: (B, 3, 120, 160) -> (B, 3, 60, 80) [hm, dx, dy]."""
+    """4-channel color-agnostic FPN: (B, 3, 120, 160) -> (B, 4, 60, 80) [corner_hm, dx, dy, edge_hm]."""
 
     def __init__(self):
         super().__init__()
@@ -51,6 +51,8 @@ class CornerNetGeo(nn.Module):
         self.head_hm = nn.Conv2d(24, 1, 1)
         nn.init.constant_(self.head_hm.bias, -2.19)
         self.head_off = nn.Conv2d(24, 2, 1)
+        self.head_edge = nn.Conv2d(24, 1, 1)
+        nn.init.constant_(self.head_edge.bias, -2.19)
 
     def forward(self, x):
         s = self.stem(x)
@@ -63,7 +65,8 @@ class CornerNetGeo(nn.Module):
         p1 = self.fuse1(self.lat1(f1) + F.interpolate(self.up2(p2), size=(60, 80), mode="bilinear", align_corners=False))
         hm = torch.sigmoid(self.head_hm(p1))
         off = torch.tanh(self.head_off(p1))
-        return torch.cat([hm, off], dim=1)
+        edge = torch.sigmoid(self.head_edge(p1))
+        return torch.cat([hm, off, edge], dim=1)
 
 
 def _random_hue_rotate_gpu(xb):
@@ -196,8 +199,31 @@ def make_geo_targets(Y_batch, H_out=60, W_out=80, sigma=1.45):
             off_tgt[b_i, 1, yy, xx] = dy_v
             off_mask[b_i, yy, xx] = 1.0
 
+    # Build 1-channel gate_edge continuity mask along all 4 sides of every visible gate!
+    # Vectorized exact point-to-segment distance on the 60x80 grid: kills cross-gate fake quads!
+    edge_tgt = torch.zeros((B, H_out, W_out), device=dev, dtype=torch.float32)
+    gx_s = (Y_batch[:, :, :, 0] / 640.0 * W_out)  # (B, 6, 4)
+    gy_s = (Y_batch[:, :, :, 1] / 480.0 * H_out)
+    ys2 = torch.arange(H_out, device=dev, dtype=torch.float32).view(1, 1, H_out, 1) + 0.5
+    xs2 = torch.arange(W_out, device=dev, dtype=torch.float32).view(1, 1, 1, W_out) + 0.5
+    for k in range(4):
+        k2 = (k + 1) & 3
+        both_vis = (v_f[:, :, k] > 0.5) & (v_f[:, :, k2] > 0.5)  # (B, 6)
+        ax = gx_s[:, :, k].view(B, 6, 1, 1)
+        ay = gy_s[:, :, k].view(B, 6, 1, 1)
+        bx = gx_s[:, :, k2].view(B, 6, 1, 1)
+        by = gy_s[:, :, k2].view(B, 6, 1, 1)
+        abx, aby = bx - ax, by - ay
+        ab2 = (abx * abx + aby * aby).clamp(min=1e-4)
+        t_proj = (((xs2 - ax) * abx + (ys2 - ay) * aby) / ab2).clamp(0.0, 1.0)
+        dx_s = xs2 - (ax + t_proj * abx)
+        dy_s = ys2 - (ay + t_proj * aby)
+        d2_seg = dx_s * dx_s + dy_s * dy_s
+        seg_hm = torch.exp(-0.5 * d2_seg / (1.15 * 1.15)) * both_vis.float().view(B, 6, 1, 1)
+        edge_tgt = torch.maximum(edge_tgt, seg_hm.amax(dim=1))
+
     hm = torch.maximum(hm, pos_mask)
-    return hm.unsqueeze(1), pos_mask.unsqueeze(1), off_tgt, off_mask.unsqueeze(1)
+    return hm.unsqueeze(1), pos_mask.unsqueeze(1), off_tgt, off_mask.unsqueeze(1), edge_tgt.unsqueeze(1)
 
 
 def extract_all_peaks_np(hm_1ch, thresh=0.25, max_k=24):
@@ -236,6 +262,7 @@ def extract_all_peaks_np(hm_1ch, thresh=0.25, max_k=24):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="ground/mujoco_sitl/mujoco_cnn_data_6k.npz")
+    ap.add_argument("--extra-data", default="", help="optional second npz (e.g. Evening 1 ugly-gate hand-walk frames)")
     ap.add_argument("--epochs", type=int, default=120)
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--out", default="ground/mujoco_sitl/corner_geo.onnx")
@@ -246,6 +273,15 @@ def main():
     n_val = max(400, len(X_all) // 8)
     X_tr, Y_tr = X_all[:-n_val], Y_all[:-n_val]
     X_va, Y_va = X_all[-n_val:], Y_all[-n_val:]
+    if args.extra_data:
+        de = np.load(args.extra_data)
+        Xe, Ye = de["X"], de["Y"]
+        nve = max(160, len(Xe) // 8)
+        # Repeat extra walk data 2x so the model strongly learns ugly dotted-LED PVC gates too!
+        X_tr = np.concatenate([X_tr, Xe[:-nve], Xe[:-nve]], axis=0)
+        Y_tr = np.concatenate([Y_tr, Ye[:-nve], Ye[:-nve]], axis=0)
+        X_va = Xe[-nve:]
+        Y_va = Ye[-nve:]
 
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = CornerNetGeo().to(dev)
@@ -269,17 +305,21 @@ def main():
             xb = torch.from_numpy(X_tr[idx]).permute(0, 3, 1, 2).float().to(dev) / 255.0
             yb = torch.from_numpy(Y_tr[idx]).float().to(dev)
             xb, yb = augment_color_agnostic_gpu(xb, yb)
-            hm_t, pos_m, off_t, off_m = make_geo_targets(yb)
+            hm_t, pos_m, off_t, off_m, edge_t = make_geo_targets(yb)
             out = model(xb)
             pred_hm = out[:, 0:1].clamp(1e-5, 1.0 - 1e-5)
             pred_off = out[:, 1:3]
+            pred_edge = out[:, 3:4].clamp(1e-5, 1.0 - 1e-5)
 
             neg_w = (1.0 - hm_t).pow(4)
             pos_l = -((1.0 - pred_hm).pow(2) * torch.log(pred_hm) * pos_m).sum()
             neg_l = -(neg_w * pred_hm.pow(2) * torch.log(1.0 - pred_hm) * (1.0 - pos_m)).sum()
             hm_loss = (pos_l + neg_l) / pos_m.sum().clamp(min=1.0)
             off_loss = (F.smooth_l1_loss(pred_off, off_t, reduction="none") * off_m).sum() / (2.0 * off_m.sum().clamp(min=1.0))
-            loss = hm_loss + 4.0 * off_loss
+            # Positive-weighted BCE on gate_edge bar continuity mask
+            w_e = 1.0 + 6.0 * edge_t
+            edge_loss = (w_e * F.binary_cross_entropy(pred_edge, edge_t, reduction="none")).mean()
+            loss = hm_loss + 4.0 * off_loss + 1.5 * edge_loss
 
             opt.zero_grad()
             loss.backward()

@@ -463,6 +463,14 @@ class MuJoCoWhoopWorld:
         else:
             img = cv2.addWeighted(img, 1.0, bloom, 0.45, 0)
 
+        # 1b. Real optical 136-deg fisheye lens + 300ms AGC happen BEFORE 480i sensor interlacing!
+        if self.brutal_analog:
+            cur_luma = float(img.mean())
+            self._agc_luma += 0.06 * (cur_luma - self._agc_luma)
+            agc_gain = float(np.clip(122.0 / max(self._agc_luma, 35.0), 0.72, 1.45))
+            img = np.clip(img.astype(np.float32) * agc_gain, 0, 255).astype(np.uint8)
+            img = cv2.remap(img, self._dist_map_x, self._dist_map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
         # 2. Angular-rate motion blur
         w_mag = float(np.linalg.norm(omega))
         klen = int(min(11, round(w_mag * 1.1)))
@@ -478,7 +486,7 @@ class MuJoCoWhoopWorld:
         ycrcb[:, :, 2] = cv2.GaussianBlur(ycrcb[:, :, 2], (7, 1), 0)
         img = cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2BGR)
 
-        # 4. 480i interlacing (mix odd scanlines from previous fresh field)
+        # 4. 480i interlacing (mix odd scanlines from previous fresh field — AFTER optical fisheye!)
         fresh = img.copy()
         if self._prev_field is not None:
             img[1::2] = self._prev_field[1::2]
@@ -494,16 +502,7 @@ class MuJoCoWhoopWorld:
         if self.rng.random() < 0.04:
             img = self.rng.integers(20, 240, (H, W, 3), dtype=np.uint8)
 
-        # 6. Brutal real-world analog camera effects: 140-deg fisheye barrel distortion + 300ms AGC lag!
-        if self.brutal_analog:
-            # Slow auto-exposure AGC (tau ~ 0.28s): turning toward a sunlit window washes out briefly!
-            cur_luma = float(img.mean())
-            self._agc_luma += 0.06 * (cur_luma - self._agc_luma)
-            agc_gain = float(np.clip(122.0 / max(self._agc_luma, 35.0), 0.65, 1.55))
-            img = np.clip(img.astype(np.float32) * agc_gain, 0, 255).astype(np.uint8)
-            img = cv2.remap(img, self._dist_map_x, self._dist_map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-
-        # 7. Monochrome / dropped 5.8 GHz colorburst (zero color info!)
+        # 6. Monochrome / dropped 5.8 GHz colorburst (zero color info!)
         if self.monochrome:
             g_img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
             img = cv2.cvtColor(g_img, cv2.COLOR_GRAY2BGR)

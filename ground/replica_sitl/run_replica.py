@@ -99,23 +99,33 @@ class ReplicaApartmentWorld(MuJoCoWhoopWorld):
     """Real 3D-scanned photorealistic Replica apartment mesh + 500 Hz MuJoCo whoop physics."""
 
     def __init__(self, gates_true, obj_path, tex_path, seed=0, analog_fx=True,
-                 all_white_gates=False, monochrome=False, brutal_analog=True):
+                 all_white_gates=False, ugly_gates=False, monochrome=False, brutal_analog=True):
         self.rng = np.random.default_rng(seed)
         self.room = (6.8, 4.0, 2.8)
         self.gates_true = gates_true
         self.analog_fx = analog_fx
         self.hard_lighting = True
         self.all_white_gates = all_white_gates
+        self.ugly_gates = ugly_gates
         self.monochrome = monochrome
         self.brutal_analog = brutal_analog
         self._agc_luma = 122.0
-        self.k_dist = np.array([-0.26, 0.07, 0.0, 0.0], dtype=np.float64) if brutal_analog else None
+        # Exact equidistant OpenCV fisheye model: render at wider pinhole FOV (~122 deg VFOV)
+        # and barrel-project onto 640x480 with K_fish so ALL 640x480 pixels are real scene (zero border stretch!)
+        self.fisheye_D = np.array([-0.04, 0.005, 0.0, 0.0], dtype=np.float64) if brutal_analog else None
         self._dist_map_x = self._dist_map_y = None
+        self._fovy_render = 122.0 if brutal_analog else FOVY_DEG
         if brutal_analog:
-            K = np.array([[FX_NOM, 0.0, 0.5 * W], [0.0, FY_NOM, 0.5 * H], [0.0, 0.0, 1.0]], dtype=np.float64)
+            fy_src = 0.5 * H / np.tan(np.radians(0.5 * self._fovy_render))
+            fx_src = fy_src * (FX_NOM / FY_NOM)
+            K_src = np.array([[fx_src, 0.0, 0.5 * W], [0.0, fy_src, 0.5 * H], [0.0, 0.0, 1.0]], dtype=np.float64)
+            # Fisheye camera intrinsics scaled so corner ray angle theta ~ 68 deg (136 deg DFOV, clean GoPro/C03 curve!)
+            K_fish = np.array([[FX_NOM * 1.45, 0.0, 0.5 * W], [0.0, FY_NOM * 1.45, 0.5 * H], [0.0, 0.0, 1.0]], dtype=np.float64)
+            self.K_fish = K_fish
             yy, xx = np.mgrid[0:H, 0:W].astype(np.float64)
             pts = np.stack([xx.ravel(), yy.ravel()], axis=-1).reshape(-1, 1, 2)
-            und = cv2.undistortPoints(pts, K, self.k_dist, P=K).reshape(H, W, 2)
+            # Map each output fisheye pixel -> unit pinhole ray -> source wide-FOV pinhole pixel!
+            und = cv2.fisheye.undistortPoints(pts, K_fish, self.fisheye_D, P=K_src).reshape(H, W, 2)
             self._dist_map_x = und[:, :, 0].astype(np.float32)
             self._dist_map_y = und[:, :, 1].astype(np.float32)
 
@@ -163,24 +173,63 @@ class ReplicaApartmentWorld(MuJoCoWhoopWorld):
         for gid, g in enumerate(gates_true):
             cc = gate_corners(g["pos"], g["normal"], g["radius"], g.get("roll", 0.0))
             bgr = GATE_BGR[gid % len(GATE_BGR)]
-            col_rgba = "0.97 0.97 0.97 1.0" if all_white_gates else f"{bgr[2]/255:.3f} {bgr[1]/255:.3f} {bgr[0]/255:.3f} 1.0"
-            bars = [
-                (cc[0], cc[1], col_rgba, f"g{gid}_t"),
-                (cc[1], cc[2], col_rgba, f"g{gid}_r"),
-                (cc[3], cc[0], col_rgba, f"g{gid}_l"),
-                (cc[2], cc[3], "0.97 0.97 0.99 1.0", f"g{gid}_b"),
-            ]
-            for a, b, rgba, bname in bars:
-                gate_xml.append(
-                    f'<geom name="{bname}" type="capsule" fromto="{a[0]:.4f} {a[1]:.4f} {a[2]:.4f} '
-                    f'{b[0]:.4f} {b[1]:.4f} {b[2]:.4f}" size="0.022" rgba="{rgba}" '
-                    f'material="led_mat" contype="1" conaffinity="1"/>'
-                )
+            led_rgba = "0.97 0.97 0.97 1.0" if all_white_gates else f"{bgr[2]/255:.3f} {bgr[1]/255:.3f} {bgr[0]/255:.3f} 1.0"
+            if ugly_gates:
+                # Realistic DIY €5 PVC/foam gate: matte grey-black pipe (ZERO emission!) +
+                # choppy discrete dotted LED beads every ~8 cm + dark corner tape elbows + slight sag!
+                pvc_rgba = "0.24 0.25 0.27 1.0"
+                bars = [
+                    (cc[0], cc[1], pvc_rgba, f"g{gid}_t"),
+                    (cc[1], cc[2], pvc_rgba, f"g{gid}_r"),
+                    (cc[3], cc[0], pvc_rgba, f"g{gid}_l"),
+                    (cc[2], cc[3], pvc_rgba, f"g{gid}_b"),
+                ]
+                for a, b, rgba, bname in bars:
+                    # Slight real-world pipe bow/sag at midpoint!
+                    mid = 0.5 * (a + b) + self.rng.normal(0.0, 0.008, 3)
+                    gate_xml.append(
+                        f'<geom name="{bname}_1" type="capsule" fromto="{a[0]:.4f} {a[1]:.4f} {a[2]:.4f} '
+                        f'{mid[0]:.4f} {mid[1]:.4f} {mid[2]:.4f}" size="0.022" rgba="{rgba}" contype="1" conaffinity="1"/>'
+                    )
+                    gate_xml.append(
+                        f'<geom name="{bname}_2" type="capsule" fromto="{mid[0]:.4f} {mid[1]:.4f} {mid[2]:.4f} '
+                        f'{b[0]:.4f} {b[1]:.4f} {b[2]:.4f}" size="0.022" rgba="{rgba}" contype="1" conaffinity="1"/>'
+                    )
+                    # Discrete dotted LED beads (8 per side, dark PVC gaps between beads!)
+                    for bi in range(8):
+                        t_b = (bi + 0.5) / 8.0
+                        bp = (1.0 - t_b) * a + t_b * b
+                        # Occasional dim/dead LED bead like a cheap €15 strip!
+                        if self.rng.random() < 0.06:
+                            continue
+                        gate_xml.append(
+                            f'<geom name="{bname}_led{bi}" type="sphere" pos="{bp[0]:.4f} {bp[1]:.4f} {bp[2]:.4f}" '
+                            f'size="0.025" rgba="{led_rgba}" material="led_mat" contype="0" conaffinity="0"/>'
+                        )
+                # Bulky dark electrical-tape elbows at corners
+                for ci, pt in enumerate(cc):
+                    gate_xml.append(
+                        f'<geom name="g{gid}_elb{ci}" type="sphere" pos="{pt[0]:.4f} {pt[1]:.4f} {pt[2]:.4f}" '
+                        f'size="0.026" rgba="0.14 0.14 0.16 1.0" contype="0" conaffinity="0"/>'
+                    )
+            else:
+                bars = [
+                    (cc[0], cc[1], led_rgba, f"g{gid}_t"),
+                    (cc[1], cc[2], led_rgba, f"g{gid}_r"),
+                    (cc[3], cc[0], led_rgba, f"g{gid}_l"),
+                    (cc[2], cc[3], "0.97 0.97 0.99 1.0", f"g{gid}_b"),
+                ]
+                for a, b, rgba, bname in bars:
+                    gate_xml.append(
+                        f'<geom name="{bname}" type="capsule" fromto="{a[0]:.4f} {a[1]:.4f} {a[2]:.4f} '
+                        f'{b[0]:.4f} {b[1]:.4f} {b[2]:.4f}" size="0.022" rgba="{rgba}" '
+                        f'material="led_mat" contype="1" conaffinity="1"/>'
+                    )
             for li, pt in enumerate([cc[2], cc[3]]):
                 if pt[2] > 0.05:
                     gate_xml.append(
                         f'<geom name="g{gid}_leg{li}" type="capsule" fromto="{pt[0]:.4f} {pt[1]:.4f} 0.0 '
-                        f'{pt[0]:.4f} {pt[1]:.4f} {pt[2]:.4f}" size="0.011" rgba="0.10 0.10 0.12 1.0" '
+                        f'{pt[0]:.4f} {pt[1]:.4f} {pt[2]:.4f}" size="0.015" rgba="0.16 0.16 0.18 1.0" '
                         f'contype="0" conaffinity="0"/>'
                     )
 
@@ -213,7 +262,7 @@ class ReplicaApartmentWorld(MuJoCoWhoopWorld):
       <freejoint name="whoop_free"/>
       <inertial pos="{self.com_off[0]:.5f} {self.com_off[1]:.5f} {self.com_off[2]:.5f}" mass="{self.mass:.5f}" diaginertia="{self.inertia[0]:.7f} {self.inertia[1]:.7f} {self.inertia[2]:.7f}"/>
       <geom name="whoop_frame" type="cylinder" size="0.048 0.016" rgba="0.15 0.85 0.95 1" contype="1" conaffinity="1"/>
-      <camera name="fpv" pos="0.025 0 0.012" xyaxes="{xyaxes}" fovy="{FOVY_DEG}"/>
+      <camera name="fpv" pos="0.025 0 0.012" xyaxes="{xyaxes}" fovy="{self._fovy_render:.2f}"/>
     </body>
   </worldbody>
 </mujoco>"""
@@ -229,18 +278,23 @@ class ReplicaApartmentWorld(MuJoCoWhoopWorld):
 
 
 def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, takeoff_s=1.5,
-                        all_white=False, monochrome=False, brutal_analog=True,
-                        detector_kind="geo", onnx_path=None, cnn_thresh=0.25, save_snap=False):
+                        all_white=False, ugly_gates=False, monochrome=False, brutal_analog=True,
+                        crsf_drop_prob=0.0, detector_kind="geo", onnx_path=None, cnn_thresh=0.25, save_snap=False):
     rng = np.random.default_rng(seed)
     gates_true, gates_map = build_replica_living_room_track(rng)
     world = ReplicaApartmentWorld(
         gates_true, REPLICA_DIR / "apartment_1.obj", REPLICA_DIR / "apartment_1.png",
         seed=int(seed + 4000), analog_fx=True, all_white_gates=all_white,
-        monochrome=monochrome, brutal_analog=brutal_analog,
+        ugly_gates=ugly_gates, monochrome=monochrome, brutal_analog=brutal_analog,
     )
     if detector_kind == "geo":
-        k_est = (world.k_dist + np.array([rng.normal(0, 0.015), rng.normal(0, 0.008), 0.0, 0.0])) if brutal_analog else None
-        detector = GeoGateDetector(onnx_path, conf_thresh=cnn_thresh, k_dist=k_est, fx=FX_NOM, fy=FY_NOM)
+        # Add realistic +-0.008 checkerboard fisheye calibration residual when brutal_analog is on!
+        if brutal_analog:
+            d_est = world.fisheye_D + np.array([rng.normal(0, 0.002), rng.normal(0, 0.001), 0.0, 0.0])
+            detector = GeoGateDetector(onnx_path, conf_thresh=cnn_thresh, fisheye_D=d_est,
+                                       fx=FX_NOM, fy=FY_NOM, fx_in=FX_NOM * 1.45, fy_in=FY_NOM * 1.45)
+        else:
+            detector = GeoGateDetector(onnx_path, conf_thresh=cnn_thresh)
     elif detector_kind == "cnn":
         detector = CnnGateDetector(onnx_path, conf_thresh=cnn_thresh)
     else:
@@ -390,7 +444,7 @@ def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, tak
             cam_queue.append((tick + 4, world.render_fpv(w_true)))
 
         yaw_drift_acc += yaw_drift_rate * 0.01
-        if ((tick + 1 + crsf_phase) % 4) == 0:
+        if ((tick + 1 + crsf_phase) % 4) == 0 and rng.random() >= crsf_drop_prob:
             rt, pt, yt = _quat_to_rpy(q_true)
             crsf_queue.append((
                 tick + 2,
@@ -476,8 +530,10 @@ def main():
     ap.add_argument("--duration", type=float, default=12.0)
     ap.add_argument("--seed0", type=int, default=9000)
     ap.add_argument("--all-white", action="store_true")
+    ap.add_argument("--ugly-gates", action="store_true", help="DIY matte grey PVC tubes + discrete dotted LED beads + dark tape elbows + sag")
     ap.add_argument("--monochrome", action="store_true")
     ap.add_argument("--brutal-analog", action="store_true")
+    ap.add_argument("--crsf-drop", type=float, default=0.0, help="ELRS CRSF telemetry packet drop probability (e.g. 0.30)")
     ap.add_argument("--detector", choices=["hsv", "cnn", "geo"], default="geo")
     ap.add_argument("--onnx", default=str(GROUND / "mujoco_sitl" / "corner_geo.onnx"))
     ap.add_argument("--cnn-thresh", type=float, default=0.25)
@@ -491,7 +547,8 @@ def main():
     for k in range(args.episodes):
         r = run_replica_episode(
             args.seed0 + k, policy, ekf_lib, twr_cap=args.twr_cap, duration_s=args.duration,
-            all_white=args.all_white, monochrome=args.monochrome, brutal_analog=args.brutal_analog,
+            all_white=args.all_white, ugly_gates=args.ugly_gates, monochrome=args.monochrome,
+            brutal_analog=args.brutal_analog, crsf_drop_prob=args.crsf_drop,
             detector_kind=args.detector, onnx_path=args.onnx, cnn_thresh=args.cnn_thresh,
             save_snap=(best_snaps is None and bool(args.save_frames)),
         )
