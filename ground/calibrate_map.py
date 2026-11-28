@@ -50,7 +50,7 @@ def _rpy_to_R(roll: float, pitch: float, yaw: float) -> np.ndarray:
 
 def _project_uv(pt_w: np.ndarray, cam_pos: np.ndarray, R_bw: np.ndarray,
                 cam_pitch_rad: float, mount: np.ndarray,
-                tan_hfov2: float = 1.7320508, tan_vfov2: float = 1.0913085):
+                tan_hfov2: float = 1.4547380, tan_vfov2: float = 1.0913085):
     b = R_bw.T @ (pt_w - cam_pos)
     cm0, sm0 = math.cos(mount[0]), math.sin(mount[0])
     b1x = cm0 * b[0] - sm0 * b[1]
@@ -81,6 +81,8 @@ def calibrate_gate_map(
     n_iters: int = 8,
     prior_pos_std: float = 0.04,
     prior_mount_std: float = 0.04,
+    tan_hfov2: float = 1.4547380,
+    tan_vfov2: float = 1.0913085,
 ):
     """Refine sloppy tape-measured gate positions from a blind hand-walk recording.
 
@@ -152,37 +154,39 @@ def calibrate_gate_map(
             f_off = 4 * fi
 
             for uv8, val4, cid in wf["dets"]:
-                g = int(cid)
-                if g < 0 or g >= ng or sum(val4) < 3:
+                if sum(val4) < 3:
                     continue
-                corners = _gate_corners_np(gate_pos[g], gate_nrm[g], gate_rad[g], 0.0)
-                proj4 = []
-                ok = True
-                for k in range(4):
-                    pr = _project_uv(corners[k], p_c, R_bw, cam_pitch_rad, mount)
-                    if pr is None:
-                        ok = False
-                        break
-                    proj4.append(pr)
-                if not ok:
-                    continue
-                proj4 = np.asarray(proj4)
-                ord_p = _image_order(proj4)
                 uv_det = np.asarray(uv8, dtype=np.float64).reshape(4, 2)
-
-                # Best cyclic shift matching detected corners to predicted image-ordered corners
-                best_sh, best_c = 0, 1e9
-                for sh in range(4):
-                    c_sum = 0.0
+                g_cands = [int(cid)] if (0 <= int(cid) < ng) else list(range(ng))
+                best_g, best_sh, best_c = -1, 0, 1e9
+                best_corners = best_proj4 = best_ord = None
+                for gc in g_cands:
+                    corners_c = _gate_corners_np(gate_pos[gc], gate_nrm[gc], gate_rad[gc], 0.0)
+                    proj_c = []
+                    ok = True
                     for k in range(4):
-                        if val4[k]:
-                            pk = ord_p[(k + sh) & 3]
-                            d = uv_det[k] - proj4[pk]
-                            c_sum += float(d[0] * d[0] + d[1] * d[1])
-                    if c_sum < best_c:
-                        best_c, best_sh = c_sum, sh
-                if best_c > (0.40 ** 2) * sum(val4):
+                        pr = _project_uv(corners_c[k], p_c, R_bw, cam_pitch_rad, mount, tan_hfov2, tan_vfov2)
+                        if pr is None:
+                            ok = False
+                            break
+                        proj_c.append(pr)
+                    if not ok:
+                        continue
+                    proj_c = np.asarray(proj_c)
+                    ord_c = _image_order(proj_c)
+                    for sh in range(4):
+                        c_sum = 0.0
+                        for k in range(4):
+                            if val4[k]:
+                                pk = ord_c[(k + sh) & 3]
+                                d = uv_det[k] - proj_c[pk]
+                                c_sum += float(d[0] * d[0] + d[1] * d[1])
+                        if c_sum < best_c:
+                            best_c, best_g, best_sh = c_sum, gc, sh
+                            best_corners, best_proj4, best_ord = corners_c, proj_c, ord_c
+                if best_g < 0 or best_c > (0.40 ** 2) * sum(val4):
                     continue
+                g, corners, proj4, ord_p = best_g, best_corners, best_proj4, best_ord
 
                 g_off = n_f + 3 * g
                 m_off = n_f + n_g
@@ -202,11 +206,11 @@ def calibrate_gate_map(
                     J = np.zeros((2, 10 if joint else 4), dtype=np.float64)
                     for a in range(3):
                         dp = np.zeros(3); dp[a] = eps_p
-                        pr1 = _project_uv(pt_w, p_c + dp, R_bw, cam_pitch_rad, mount)
+                        pr1 = _project_uv(pt_w, p_c + dp, R_bw, cam_pitch_rad, mount, tan_hfov2, tan_vfov2)
                         if pr1 is not None:
                             J[:, a] = (pr1 - pr0) / eps_p
                     R_dy = _rpy_to_R(r_m, p_m, y_m + frame_dyaw[fi] + eps_a)
-                    pr_y = _project_uv(pt_w, p_c, R_dy, cam_pitch_rad, mount)
+                    pr_y = _project_uv(pt_w, p_c, R_dy, cam_pitch_rad, mount, tan_hfov2, tan_vfov2)
                     if pr_y is not None:
                         J[:, 3] = (pr_y - pr0) / eps_a
 
@@ -216,7 +220,7 @@ def calibrate_gate_map(
                         J[:, 4:7] = -J[:, 0:3]
                         for a in range(3):
                             dm = np.zeros(3); dm[a] = eps_a
-                            pr_m = _project_uv(pt_w, p_c, R_bw, cam_pitch_rad, mount + dm)
+                            pr_m = _project_uv(pt_w, p_c, R_bw, cam_pitch_rad, mount + dm, tan_hfov2, tan_vfov2)
                             if pr_m is not None:
                                 J[:, 7 + a] = (pr_m - pr0) / eps_a
 

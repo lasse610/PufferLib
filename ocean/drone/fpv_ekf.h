@@ -514,10 +514,11 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
 
     e->pos.x = clampf(e->pos.x + e->vel.x * dt + 0.5f * ax * dt * dt, -10.0f, 10.0f);
     e->pos.y = clampf(e->pos.y + e->vel.y * dt + 0.5f * ay * dt * dt, -10.0f, 10.0f);
-    e->pos.z = clampf(e->pos.z + e->vel.z * dt + 0.5f * az * dt * dt, -2.0f, 6.0f);
+    e->pos.z = clampf(e->pos.z + e->vel.z * dt + 0.5f * az * dt * dt, 0.0f, 6.0f);
     e->vel.x = clampf(e->vel.x + ax * dt, -prof->max_vel, prof->max_vel);
     e->vel.y = clampf(e->vel.y + ay * dt, -prof->max_vel, prof->max_vel);
     e->vel.z = clampf(e->vel.z + az * dt, -prof->max_vel, prof->max_vel);
+    if (e->pos.z <= 0.0f && e->vel.z < 0.0f) e->vel.z = 0.0f;
 
     e->quat = ekf_quat_norm(quat_mul(q_mid, dq_half));
 
@@ -608,6 +609,35 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
             ekf_fuse_crsf(e, e->crsf_ring[csrc][0], e->crsf_ring[csrc][1], e->crsf_ring[csrc][2], cdel);
         }
     }
+}
+
+// Stationary ground prediction (disarmed or spooling on the carpet before liftoff):
+// prevents freefall underground and protects thrust_scale while allowing vision + CRSF lock!
+static inline void ekf_predict_on_ground(FpvEkf* e, float floor_z) {
+    int head = e->ring_head;
+    e->pos.z = floor_z;
+    e->vel = (Vec3){0.0f, 0.0f, 0.0f};
+    e->omega_est[0] = e->omega_est[1] = e->omega_est[2] = 0.0f;
+    for (int m = 0; m < 4; m++) e->sh_rpm[m] = 0.0f;
+    e->sh_ix = e->sh_iy = e->sh_iz = 0.0f;
+    e->sh_pwx = e->sh_pwy = e->sh_pwz = 0.0f;
+    e->sh_fnom = 0.0f;
+    e->ab_xy[0] = e->ab_xy[1] = 0.0f;
+    // Keep velocity covariance tight at 0 while letting XY/yaw stay observable to vision + CRSF
+    for (int i = 3; i < 6; i++) {
+        for (int j = 0; j < EKF_DIM; j++) e->P[i][j] = e->P[j][i] = 0.0f;
+        e->P[i][i] = 1e-4f;
+    }
+    e->P[0][0] = fminf(e->P[0][0] + 1e-5f, 1.0f);
+    e->P[1][1] = fminf(e->P[1][1] + 1e-5f, 1.0f);
+    e->P[2][2] = fminf(e->P[2][2] + 1e-6f, 0.04f);
+    for (int c = 6; c < 9; c++) e->P[c][c] = fminf(e->P[c][c] + 1e-5f, 0.5f);
+    e->P[9][9] = fminf(e->P[9][9] + EKF_Q_YAWB * EKF_Q_YAWB, 1.0f);
+    e->pos_hist[head] = e->pos;
+    e->quat_hist[head] = e->quat;
+    e->yawb_hist[head] = e->yaw_bias;
+    for (int k = 0; k < 3; k++) e->mount_hist[head][k] = e->mount[k];
+    e->crsf_age++;
 }
 
 // Exact analytic camera projection & Jacobian for 3D point c w.r.t.

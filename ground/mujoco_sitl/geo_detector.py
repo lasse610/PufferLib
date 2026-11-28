@@ -110,25 +110,47 @@ def _edge_continuity_score(edge_hm, pts_q, val_q):
 class GeoGateDetector:
     """Color-agnostic ONNX corner+center+edge detector emitting unlabeled quads (color_id=-1)."""
 
-    def __init__(self, onnx_path, conf_thresh=0.22, fisheye_D=None, fx=None, fy=None, fx_in=None, fy_in=None):
+    def __init__(self, onnx_path, conf_thresh=0.22, fisheye_D=None, fx=None, fy=None,
+                 fx_in=None, fy_in=None, cx_in=None, cy_in=None, K_in=None):
         self.net = cv2.dnn.readNetFromONNX(str(onnx_path))
         self.conf_thresh = conf_thresh
         self._undist_map1 = self._undist_map2 = None
         if fisheye_D is not None and fx is not None and fy is not None:
-            fxi = fx if fx_in is None else fx_in
-            fyi = fy if fy_in is None else fy_in
-            K_in = np.array([[fxi * 0.25, 0.0, 80.0], [0.0, fyi * 0.25, 60.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-            K_out = np.array([[fx * 0.25, 0.0, 80.0], [0.0, fy * 0.25, 60.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+            # Undistort at 320x240 (0.5x of 640x480) BEFORE downsampling to 160x120
+            # so thin distant DIY gate bars aren't smeared, supporting arbitrary calibrated (cx, cy)!
+            if K_in is not None:
+                Kin = np.asarray(K_in, dtype=np.float64).copy()
+                Kin[0, :] *= 0.5
+                Kin[1, :] *= 0.5
+            else:
+                fxi = fx if fx_in is None else fx_in
+                fyi = fy if fy_in is None else fy_in
+                cxi = (0.5 * W) if cx_in is None else float(cx_in)
+                cyi = (0.5 * H) if cy_in is None else float(cy_in)
+                Kin = np.array([[fxi * 0.5, 0.0, cxi * 0.5],
+                                [0.0, fyi * 0.5, cyi * 0.5],
+                                [0.0, 0.0, 1.0]], dtype=np.float64)
+            Kout = np.array([[fx * 0.5, 0.0, 160.0],
+                             [0.0, fy * 0.5, 120.0],
+                             [0.0, 0.0, 1.0]], dtype=np.float64)
             D = np.asarray(fisheye_D, dtype=np.float64).reshape(4, 1)
             self._undist_map1, self._undist_map2 = cv2.fisheye.initUndistortRectifyMap(
-                K_in, D, np.eye(3), K_out, (160, 120), cv2.CV_16SC2
+                Kin, D, np.eye(3), Kout, (320, 240), cv2.CV_16SC2
             )
 
-    def detect(self, bgr_img):
-        even = bgr_img[0::2, ::2]
-        small = cv2.resize(even, (160, 120), interpolation=cv2.INTER_AREA)
+    def detect(self, bgr_img, field="even"):
+        # Unpack single 480i field (supports both even and odd fields for true 60 Hz from 30 fps UVC!)
+        if field == "odd":
+            half = bgr_img[1::2, ::2]
+        elif field == "full":
+            half = cv2.resize(bgr_img, (320, 240), interpolation=cv2.INTER_AREA)
+        else:
+            half = bgr_img[0::2, ::2]
+        if half.shape[0] != 240 or half.shape[1] != 320:
+            half = cv2.resize(half, (320, 240), interpolation=cv2.INTER_LINEAR)
         if self._undist_map1 is not None:
-            small = cv2.remap(small, self._undist_map1, self._undist_map2, cv2.INTER_LINEAR)
+            half = cv2.remap(half, self._undist_map1, self._undist_map2, cv2.INTER_LINEAR)
+        small = cv2.resize(half, (160, 120), interpolation=cv2.INTER_AREA)
         blob = cv2.dnn.blobFromImage(small, scalefactor=1.0 / 255.0, swapRB=False)
         self.net.setInput(blob)
         out = self.net.forward()[0]  # (3 or 4, 60, 80)

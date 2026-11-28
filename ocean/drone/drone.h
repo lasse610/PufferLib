@@ -46,16 +46,16 @@ typedef enum {
     ACTION_ANGLE = 2, // collective thrust + roll/pitch angles + yaw rate (Betaflight ANGLE)
 } ActionMode;
 
-// Observation/action delay ring size: up to DRONE_MAX_LATENCY policy steps (10 ms each).
-#define DRONE_MAX_LATENCY 8
+// Observation/action delay ring size: up to DRONE_MAX_LATENCY policy steps (10 ms each, 160 ms max).
+#define DRONE_MAX_LATENCY 16
 #define DRONE_HIST (DRONE_MAX_LATENCY + 1)
 
 #include "fpv_ekf.h"
 
 // Default rate-controller gains per profile (see physics.h CTBR); tuned on step
 // responses: whoop ~60 ms to 90% with ~3% overshoot, Crazyflie ~240 ms (slow motors).
-static const float CTBR_DEFAULT_KP[NUM_DRONE_PROFILES] = {16.0f, 60.0f};
-static const float CTBR_DEFAULT_KD[NUM_DRONE_PROFILES] = {1.0f, 1.0f};
+static const float CTBR_DEFAULT_KP[NUM_DRONE_PROFILES] = {16.0f, 60.0f, 65.0f};
+static const float CTBR_DEFAULT_KD[NUM_DRONE_PROFILES] = {1.0f, 1.0f, 1.0f};
 
 typedef struct {
     float dist;

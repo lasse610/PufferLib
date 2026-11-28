@@ -65,8 +65,8 @@ def run_mujoco_episode(seed, policy, ekf_lib, twr_cap=2.8, duration_s=12.0,
     )
     if detector_kind == "geo":
         # Add realistic +-0.015 checkerboard lens-calibration residual when brutal_analog is on!
-        k_est = (world.k_dist + np.array([rng.normal(0, 0.015), rng.normal(0, 0.008), 0.0, 0.0])) if brutal_analog else None
-        detector = GeoGateDetector(onnx_path, conf_thresh=cnn_thresh, k_dist=k_est, fx=FX_NOM, fy=FY_NOM)
+        d_est = (world.fisheye_D + np.array([rng.normal(0, 0.002), rng.normal(0, 0.001), 0.0, 0.0])) if (brutal_analog and getattr(world, "fisheye_D", None) is not None) else None
+        detector = GeoGateDetector(onnx_path, conf_thresh=cnn_thresh, fisheye_D=d_est, fx=FX_NOM, fy=FY_NOM)
     elif detector_kind == "cnn":
         detector = CnnGateDetector(onnx_path, conf_thresh=cnn_thresh)
     else:

@@ -511,12 +511,15 @@ def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, tak
         if phase == "TAKEOFF":
             p_std = float(ekf_lib.ekf_api_pos_std(ekf))
             blind_st = int(ekf_lib.ekf_api_blind_steps(ekf))
-            lock_streak = lock_streak + 1 if (tick >= min_takeoff_ticks and p_std < 0.16 and blind_st <= 4) else 0
-            if lock_streak >= 8 or tick >= max_takeoff_ticks:
+            lock_streak = lock_streak + 1 if (tick >= min_takeoff_ticks and p_std < 0.18 and blind_st <= 6) else 0
+            if lock_streak >= 8:
                 in_race = True
                 phase = "ACRO_RACE"
                 race_start_tick = tick
                 policy.reset()
+            elif tick >= max_takeoff_ticks:
+                crash_reason = "takeoff_abort"
+                break
         elif phase == "ACRO_RACE":
             if land_after_gates > 0 and gates_passed >= land_after_gates and ekf_gidx.value == g0:
                 phase = "BRAKE_RETURN"

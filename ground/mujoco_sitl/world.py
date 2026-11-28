@@ -388,7 +388,7 @@ class MuJoCoWhoopWorld:
         mujoco.mj_step(self.model, self.data)
         return self.data.ncon
 
-    def step_bf_motors_2ms(self, bf_motors_01, twr_cap=2.6, sag=1.0):
+    def step_bf_motors_2ms(self, bf_motors_01, max_twr_phys=4.2, sag=1.0):
         """Drive MuJoCo's 4 physical rotors directly from REAL Betaflight SITL motor outputs
         bf_motors_01 = [M1_RR, M2_FR, M3_RL, M4_FL] in [0, 1]. Returns (ncon, f_body_accel)."""
         dt = 0.002
@@ -399,11 +399,10 @@ class MuJoCoWhoopWorld:
 
         # Map Betaflight Quad-X [RR, FR, RL, FL] -> MuJoCo [FR, RR, RL, FL]
         u = np.clip([bf_motors_01[1], bf_motors_01[0], bf_motors_01[2], bf_motors_01[3]], 0.0, 1.0)
-        # Motor command [0, 1] -> linear RPM (Betaflight DShot + thrust_linearization=0)
-        # At u=1.0, total thrust = twr_cap * nominal_hover_thrust (matches real 1S 65mm whoop!)
-        t_mmax = 0.25 * twr_cap * (0.036 * 9.81)
+        # Real 65mm tinywhoop physical max TWR (~4.2g on nominal 0.030 kg mass; zero RPM when disarmed!)
+        t_mmax = 0.25 * max_twr_phys * (0.030 * 9.81)
         rpm_max_cap = np.sqrt(t_mmax / 1.38e-10)
-        rpm_tgt = rpm_max_cap * (0.05 + 0.95 * u)
+        rpm_tgt = np.where(u > 1e-3, rpm_max_cap * (0.04 + 0.96 * u), 0.0)
 
         tau_m = np.where(rpm_tgt >= self.rpms, self.tau_up, self.tau_down)
         self.rpms += (rpm_tgt - self.rpms) * np.minimum(1.0, dt / tau_m)

@@ -133,6 +133,7 @@ typedef struct {
 typedef enum {
     PROFILE_CRAZYFLIE = 0,
     PROFILE_WHOOP75 = 1,
+    PROFILE_WHOOP65 = 2,
 } DroneProfileId;
 
 // Field order: mass, ixx, iyy, izz, arm_len, k_thrust, k_ang_damp, k_drag, b_drag,
@@ -142,17 +143,14 @@ static const DroneProfile DRONE_PROFILES[] = {
     {BASE_MASS, BASE_IXX, BASE_IYY, BASE_IZZ, BASE_ARM_LEN, BASE_K_THRUST, BASE_K_ANG_DAMP,
      BASE_K_DRAG, BASE_B_DRAG, BASE_MAX_RPM, BASE_MAX_VEL, BASE_MAX_OMEGA, BASE_K_MOT},
     // PROFILE_WHOOP75: 75 mm 1S brushless tiny whoop (0802 motors, 40 mm props, ducts).
-    // The planned drone is a 65 mm whoop (Meteor65 Pro class): mass and thrust match it
-    // (BetaFPV: ~23 g dry, thrust/weight ~4), but its arm is ~0.0325 m, not 0.0375, its
-    // motor inertia ~25% lower, and an LED cross adds ~10%. Measure before retraining.
-    // ESTIMATES, not measurements: 30 g all-up, ~28 g peak thrust per motor at 45k loaded
-    // RPM (thrust/weight ~3.8), inertia from point masses (motors at 26.5 mm per axis plus
-    // battery/frame), 30 ms motor time constant, linear drag from the ducts. Replace with
-    // thrust-stand / swing-test numbers for the real airframe.
     {0.030f, 1.5e-5f, 1.5e-5f, 2.6e-5f, 0.0375f, 1.38e-10f, 0.0f,
      0.006f, 0.02f, 45000.0f, 20.0f, 35.0f, 0.03f},
+    // PROFILE_WHOOP65: 65 mm 1S brushless tiny whoop (BetaFPV Air65 / Mobula6 2024 class:
+    // ~25 g AUW with 300 mAh 1S LiHV, 32.5 mm arm, 0702 27000KV, 31 mm props, TWR ~4.5g).
+    {0.025f, 8.0e-6f, 8.0e-6f, 1.4e-5f, 0.0325f, 1.25e-10f, 0.0f,
+     0.005f, 0.018f, 48000.0f, 20.0f, 35.0f, 0.025f},
 };
-#define NUM_DRONE_PROFILES 2
+#define NUM_DRONE_PROFILES 3
 
 typedef struct {
     State state;
