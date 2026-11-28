@@ -765,11 +765,13 @@ static inline void ekf_image_order(const float uv[8], int ord[4]) {
 // Fast labeled-corner update (used during clean PufferLib training).
 static inline void ekf_update_cam(FpvEkf* e, const Target* gates, int num_gates,
         float cam_pitch_nom_rad, int obs_latency_true, int obs_latency_nom) {
-    int cidx = (e->ring_head - obs_latency_true + DRONE_HIST) % DRONE_HIST;
+    int lt = obs_latency_true < 0 ? 0 : (obs_latency_true >= DRONE_HIST ? DRONE_HIST - 1 : obs_latency_true);
+    int ln = obs_latency_nom < 0 ? 0 : (obs_latency_nom >= DRONE_HIST ? DRONE_HIST - 1 : obs_latency_nom);
+    int cidx = (e->ring_head - lt + DRONE_HIST) % DRONE_HIST;
     const EkfCamFrame* cf = &e->cam_ring[cidx];
     if (cf->count <= 0) { e->blind_steps++; return; }
 
-    int hidx = (e->ring_head - obs_latency_nom + DRONE_HIST) % DRONE_HIST;
+    int hidx = (e->ring_head - ln + DRONE_HIST) % DRONE_HIST;
     Vec3 p_old = e->pos_hist[hidx];
     Quat q_old = e->quat_hist[hidx];
     const float* m_old = e->mount_hist[hidx];
@@ -958,11 +960,13 @@ static inline int ekf_consensus(const EkfCamFrame* cf, const int usable[EKF_MAX_
 
 static inline void ekf_update_cam_ransac(FpvEkf* e, const Target* gates, int num_gates,
         float cam_pitch_nom_rad, int obs_latency_true, int obs_latency_nom, EkfAssocStats* st) {
-    int cidx = (e->ring_head - obs_latency_true + DRONE_HIST) % DRONE_HIST;
+    int lt = obs_latency_true < 0 ? 0 : (obs_latency_true >= DRONE_HIST ? DRONE_HIST - 1 : obs_latency_true);
+    int ln = obs_latency_nom < 0 ? 0 : (obs_latency_nom >= DRONE_HIST ? DRONE_HIST - 1 : obs_latency_nom);
+    int cidx = (e->ring_head - lt + DRONE_HIST) % DRONE_HIST;
     const EkfCamFrame* cf = &e->cam_ring[cidx];
     if (cf->nquads <= 0) { e->blind_steps++; return; }
 
-    int hidx = (e->ring_head - obs_latency_nom + DRONE_HIST) % DRONE_HIST;
+    int hidx = (e->ring_head - ln + DRONE_HIST) % DRONE_HIST;
     Vec3 p_old = e->pos_hist[hidx];
     Quat q_old = e->quat_hist[hidx];
     const float* m_old = e->mount_hist[hidx];

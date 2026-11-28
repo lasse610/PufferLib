@@ -15,6 +15,8 @@ Zero ground-truth poses or true gate coordinates are ever accessed!
 from __future__ import annotations
 
 import math
+
+import cv2
 import numpy as np
 
 
@@ -74,6 +76,100 @@ def _image_order(uv4: np.ndarray) -> np.ndarray:
     return np.argsort(ang)
 
 
+def _pnp_init_frame(wf: dict, gate_pos: np.ndarray, gate_nrm: np.ndarray, gate_rad: np.ndarray,
+                    cam_pitch_rad: float, tan_hfov2: float, tan_vfov2: float,
+                    prev_pos: np.ndarray | None = None):
+    """Estimate initial (cam_pos, dyaw) for a walk frame with NO oracle pos_init and NO color IDs!
+    Uses OpenCV PnP on the largest detected 4-corner gate across candidate map gates, scoring
+    hypotheses by multi-gate reprojection support + smoothness to prev_pos."""
+    ng = len(gate_pos)
+    r_m, p_m, y_m = wf["crsf_rpy"]
+    # Camera-to-body rotation for nominal cam_pitch_rad (body X fwd, Y left, Z up -> cam Z fwd, X right, Y down)
+    sp, cp = math.sin(cam_pitch_rad), math.cos(cam_pitch_rad)
+    # R_cb maps body vector -> cam vector: [cx, cy, cz] = [-by, sp*bx - cp*bz, cp*bx + sp*bz]
+    R_cb = np.array([
+        [0.0, -1.0,  0.0],
+        [sp,   0.0, -cp],
+        [cp,   0.0,  sp],
+    ], dtype=np.float64)
+    K_unit = np.array([[1.0 / tan_hfov2, 0.0, 0.0],
+                       [0.0, 1.0 / tan_vfov2, 0.0],
+                       [0.0, 0.0, 1.0]], dtype=np.float64)
+
+    # Pick the largest valid 4-corner detection as PnP anchor
+    anchor = None
+    best_area = -1.0
+    for uv8, val4, cid in wf["dets"]:
+        if sum(val4) < 4:
+            continue
+        uv4 = np.asarray(uv8, dtype=np.float64).reshape(4, 2)
+        ord_d = _image_order(uv4)
+        q = uv4[ord_d]
+        area = 0.5 * abs(sum(float(q[k, 0] * q[(k + 1) & 3, 1] - q[(k + 1) & 3, 0] * q[k, 1]) for k in range(4)))
+        if area > best_area:
+            best_area = area
+            anchor = (q, int(cid))
+    if anchor is None:
+        return (prev_pos.copy() if prev_pos is not None else np.zeros(3)), 0.0
+
+    q_det, cid_a = anchor
+    g_cands = [cid_a] if (0 <= cid_a < ng) else list(range(ng))
+    best_score = -1e9
+    best_pose = (prev_pos.copy() if prev_pos is not None else np.zeros(3), 0.0)
+    zero_m = np.zeros(3, dtype=np.float64)
+
+    for g in g_cands:
+        corners_w = _gate_corners_np(gate_pos[g], gate_nrm[g], gate_rad[g], 0.0)
+        for flip in (False, True):
+            cw_use = corners_w[::-1] if flip else corners_w
+            for sh in range(4):
+                obj = np.ascontiguousarray(np.roll(cw_use, -sh, axis=0), dtype=np.float64)
+                ok, rvec, tvec = cv2.solvePnP(obj, q_det, K_unit, None, flags=cv2.SOLVEPNP_SQPNP)
+                if not ok:
+                    continue
+                R_cw, _ = cv2.Rodrigues(rvec)
+                pos_w = (-R_cw.T @ tvec.reshape(3)).ravel()
+                if not np.all(np.isfinite(pos_w)) or pos_w[2] < -0.2 or pos_w[2] > 3.2:
+                    continue
+                # Must be in front of camera (gate center has positive camera Z)
+                if float((R_cw @ gate_pos[g] + tvec.reshape(3))[2]) < 0.25:
+                    continue
+                # R_bw = R_cw.T @ R_cb -> extract yaw and compare with CRSF yaw
+                R_bw = R_cw.T @ R_cb
+                yaw_w = math.atan2(R_bw[1, 0], R_bw[0, 0])
+                dyaw = float(((yaw_w - y_m) + math.pi) % (2.0 * math.pi) - math.pi)
+                R_test = _rpy_to_R(r_m, p_m, y_m + dyaw)
+                # Score against ALL detections in this frame!
+                inliers = 0
+                err_sum = 0.0
+                for uv8_o, val4_o, cid_o in wf["dets"]:
+                    if sum(val4_o) < 3:
+                        continue
+                    uv_o = np.asarray(uv8_o, dtype=np.float64).reshape(4, 2)
+                    cands_o = [int(cid_o)] if (0 <= int(cid_o) < ng) else list(range(ng))
+                    b_err = 1e9
+                    for go in cands_o:
+                        cw_o = _gate_corners_np(gate_pos[go], gate_nrm[go], gate_rad[go], 0.0)
+                        pr_o = [_project_uv(cw_o[k], pos_w, R_test, cam_pitch_rad, zero_m, tan_hfov2, tan_vfov2) for k in range(4)]
+                        if any(p is None for p in pr_o):
+                            continue
+                        pr_o = np.asarray(pr_o)
+                        ord_o = _image_order(pr_o)
+                        for sho in range(4):
+                            cs = sum(float(np.sum((uv_o[k] - pr_o[ord_o[(k + sho) & 3]]) ** 2)) for k in range(4) if val4_o[k])
+                            if cs < b_err:
+                                b_err = cs
+                    if b_err < (0.35 ** 2) * sum(val4_o):
+                        inliers += 1
+                        err_sum += b_err
+                smooth = -0.05 * float(np.linalg.norm(pos_w - prev_pos)) if prev_pos is not None else 0.0
+                score = inliers * 2.0 - err_sum * 5.0 + smooth
+                if score > best_score:
+                    best_score = score
+                    best_pose = (pos_w, dyaw)
+    return best_pose
+
+
 def calibrate_gate_map(
     gates_map_init: list[dict],
     walk_frames: list[dict],
@@ -83,17 +179,24 @@ def calibrate_gate_map(
     prior_mount_std: float = 0.04,
     tan_hfov2: float = 1.4547380,
     tan_vfov2: float = 1.0913085,
+    max_keyframes: int = 80,
 ):
     """Refine sloppy tape-measured gate positions from a blind hand-walk recording.
 
     Each entry in `walk_frames` has ONLY real sensor data (zero ground truth!):
       - 'crsf_rpy': (roll, pitch, yaw_raw) from noisy CRSF telemetry
-      - 'dets': list of (uv8_norm, valid4, color_id) from real corner detector
-      - 'pos_init': rough initial guess (e.g. from single-frame PnP or last solved pose)
+      - 'dets': list of (uv8_norm, valid4, color_id) from real corner detector (cid=-1 supported!)
+      - 'pos_init': optional rough initial guess (computed automatically via PnP when omitted!)
 
     Returns (refined_gates_map, est_mount_rad[3]).
     """
     ng = len(gates_map_init)
+    if len(walk_frames) > max_keyframes:
+        # Prefer multi-gate keyframes, uniformly subsampled to keep BA < 50 ms!
+        multi = [wf for wf in walk_frames if len(wf["dets"]) >= 2]
+        pool = multi if len(multi) >= 16 else walk_frames
+        idxs = np.linspace(0, len(pool) - 1, min(max_keyframes, len(pool)), dtype=int)
+        walk_frames = [pool[int(i)] for i in idxs]
     nf = len(walk_frames)
     if nf < 8:
         return [dict(g, pos=np.array(g["pos"], dtype=np.float64).copy()) for g in gates_map_init], np.zeros(3)
@@ -105,17 +208,20 @@ def calibrate_gate_map(
     gate_rad = np.array([g["radius"] for g in gates_map_init], dtype=np.float64)
     mount = np.zeros(3, dtype=np.float64)
 
-    # Initialize each frame pose using single-frame 4-DOF solve against initial map
+    # Initialize each frame pose via single-frame PnP (works with unlabeled cid=-1 & unaligned yaw!)
     frame_pos = np.zeros((nf, 3), dtype=np.float64)
     frame_dyaw = np.zeros(nf, dtype=np.float64)
+    prev_p = None
     for fi, wf in enumerate(walk_frames):
-        # Rough starting point: 1.5 m in front of the first detected gate
-        if wf["dets"]:
-            cid = int(wf["dets"][0][2])
-            if 0 <= cid < ng:
-                frame_pos[fi] = gate_pos[cid] - gate_nrm[cid] * 1.6
         if "pos_init" in wf and wf["pos_init"] is not None:
             frame_pos[fi] = np.asarray(wf["pos_init"], dtype=np.float64)
+            frame_dyaw[fi] = 0.0
+        else:
+            p_est, dy_est = _pnp_init_frame(wf, gate_pos, gate_nrm, gate_rad,
+                                           cam_pitch_rad, tan_hfov2, tan_vfov2, prev_pos=prev_p)
+            frame_pos[fi] = p_est
+            frame_dyaw[fi] = dy_est
+        prev_p = frame_pos[fi]
 
     # Parameter vector: [frame_pos(3*nf), frame_dyaw(nf), gate_dpos(3*ng), mount(3)]
     n_f = 4 * nf

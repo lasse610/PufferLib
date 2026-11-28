@@ -26,6 +26,7 @@ typedef struct {
     int action_mode;
     int on_ground;
     float floor_z;
+    float mount_init[3];
     float cam_pitch_nom_rad;
     float angle_lim_rad;
     float angle_kp;
@@ -123,6 +124,9 @@ void ekf_api_set_on_ground(EkfHandle* h, int on_ground, float floor_z) {
 }
 
 void ekf_api_set_mount(EkfHandle* h, float myaw, float mpitch, float mroll) {
+    h->mount_init[0] = myaw;
+    h->mount_init[1] = mpitch;
+    h->mount_init[2] = mroll;
     h->ekf.mount[0] = myaw;
     h->ekf.mount[1] = mpitch;
     h->ekf.mount[2] = mroll;
@@ -131,6 +135,12 @@ void ekf_api_set_mount(EkfHandle* h, float myaw, float mpitch, float mroll) {
         h->ekf.mount_hist[k][1] = mpitch;
         h->ekf.mount_hist[k][2] = mroll;
     }
+}
+
+void ekf_api_get_mount(const EkfHandle* h, float out3[3]) {
+    out3[0] = h->ekf.mount[0];
+    out3[1] = h->ekf.mount[1];
+    out3[2] = h->ekf.mount[2];
 }
 
 void ekf_api_set_action_mode(EkfHandle* h, int action_mode) {
@@ -143,6 +153,10 @@ void ekf_api_reset(EkfHandle* h, const float init_pos[3], const float init_vel[3
     Vec3 v0 = {init_vel[0], init_vel[1], init_vel[2]};
     Quat q0 = ekf_rpy_to_quat(init_rpy[0], init_rpy[1], init_rpy[2]);
     ekf_reset_init(&h->ekf, p0, v0, q0, 0.0f);
+    // Preserve calibrated camera mount across reset (R2-C5)!
+    for (int c = 0; c < 3; c++) h->ekf.mount[c] = h->mount_init[c];
+    for (int k = 0; k < DRONE_HIST; k++)
+        for (int c = 0; c < 3; c++) h->ekf.mount_hist[k][c] = h->mount_init[c];
     h->ekf.ekf_gate_idx = start_gate_idx;
     h->ekf.ekf_approached = 0;
     for (int k = 0; k < DRONE_HIST; k++) {

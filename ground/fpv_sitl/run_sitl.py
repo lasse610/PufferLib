@@ -67,6 +67,7 @@ def _load_ekf_lib():
     so.ekf_api_set_room.argtypes = [p, f, f, f, f, f, f]
     so.ekf_api_set_on_ground.argtypes = [p, i, f]
     so.ekf_api_set_mount.argtypes = [p, f, f, f]
+    so.ekf_api_get_mount.argtypes = [p, fp]
     so.ekf_api_set_action_mode.argtypes = [p, i]
     so.ekf_api_get_prox6.argtypes = [p, fp]
     so.ekf_api_reset.argtypes = [p, fp, fp, fp, i]

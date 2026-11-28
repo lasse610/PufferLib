@@ -16,9 +16,9 @@
     "fisheye_D": [-0.04, 0.005, 0.0, 0.0]
   },
   "launch_pad": {
-    "start_gate_idx": 0,
-    "xy": [-2.6, 0.2],
-    "yaw_deg": 90.0,
+    "start_gate_idx": 1,
+    "xy": [-1.25, 1.65],
+    "yaw_deg": 0.0,
     "hover_z": 0.55
   },
   "room_bounds": [-3.65, 3.45, 0.85, 4.85, 0.0, 2.78],

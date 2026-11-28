@@ -187,10 +187,14 @@ class CrsfLink:
         self.telemetry = CrsfTelemetryParser()
         if not dry_run:
             import serial  # pyserial; imported lazily so dry runs need no port
-            self.serial = serial.Serial(port, baudrate=baud, timeout=0, write_timeout=0.01)
-            # pyserial asserts RTS on open; an LED left on RTS (tools/stamp_offset.py) would
-            # then shine in flight as a stray blob. Not every device has modem lines.
+            self.serial = serial.Serial(
+                port, baudrate=baud, timeout=0, write_timeout=0.01,
+                rtscts=False, dsrdtr=False,
+            )
+            # Drop BOTH DTR and RTS so ESP32 auto-reset circuits (RadioMaster Ranger Micro/Nano USB-C)
+            # do not hold GPIO0 low / stay stuck in bootloader!
             try:
+                self.serial.dtr = False
                 self.serial.rts = False
             except OSError:
                 pass
