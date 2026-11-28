@@ -397,9 +397,12 @@ def run_bf_episode(seed, policy, ekf_lib, bf_bin, twr_cap=2.6, duration_s=10.0,
 
         policy.reset()
         obs = np.zeros(23, dtype=np.float32)
+        ekf_lib.ekf_api_set_room(ekf, -0.5 * room[0], 0.5 * room[0], -0.5 * room[1], 0.5 * room[1], 0.0, room[2])
+        prox6 = np.zeros(6, dtype=np.float32)
         ekf_state = np.zeros(11, dtype=np.float32)
         ekf_gidx = ctypes.c_int(g0)
         ekf_lib.ekf_api_get_obs(ekf, obs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+        ekf_lib.ekf_api_get_prox6(ekf, prox6.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
 
         cam_queue, crsf_queue = deque(), deque()
         min_takeoff_ticks = int(round(takeoff_s * 100.0))
@@ -525,7 +528,8 @@ def run_bf_episode(seed, policy, ekf_lib, bf_bin, twr_cap=2.6, duration_s=10.0,
                 act = np.clip([a0, 6.0 * (r_des - re_) / 10.0, 6.0 * (p_des - pit_e) / 10.0, 3.0 * dyaw / 10.0],
                               -1.0, 1.0).astype(np.float32)
             else:
-                act = np.clip(policy.step(obs)[0], -1.0, 1.0).astype(np.float32)
+                p_obs = np.concatenate([obs, prox6]) if policy.obs_size == 29 else obs
+                act = np.clip(policy.step(p_obs)[0], -1.0, 1.0).astype(np.float32)
 
             # Send RC sticks to REAL Betaflight SITL through REAL ground/crsf.py 0x16 binary frame!
             ch_us = act_to_bf_aetr_us(act, twr_cap=twr_cap, arm=True)
@@ -593,6 +597,7 @@ def run_bf_episode(seed, policy, ekf_lib, bf_bin, twr_cap=2.6, duration_s=10.0,
                     ekf_state.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                     ctypes.byref(ekf_gidx),
                 )
+            ekf_lib.ekf_api_get_prox6(ekf, prox6.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
 
             perr = float(np.linalg.norm(ekf_state[0:3] - p_true))
             if in_race:

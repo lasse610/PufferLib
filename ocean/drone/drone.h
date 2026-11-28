@@ -18,8 +18,8 @@
 typedef float obs_t;
 #include "pufferenv.h"
 
-// 5c API surface (pufferl / puffercpu)
-#define OBS_SIZE DRONE_OBS_SIZE
+// 5c API surface (pufferl / puffercpu): 23 base state/gate floats + 6 body-frame obstacle proximity floats
+#define OBS_SIZE (DRONE_OBS_SIZE + 6)
 #define NUM_ATNS 4
 #define ACT_SIZES {1, 1, 1, 1}
 #define MAX_DRONES 256
@@ -183,6 +183,8 @@ struct Env {
     float fpv_drone_radius;
     float fpv_center_weight;
     float fpv_vel_cap;
+    int fpv_track_diverse;
+    int fpv_obstacles;
     int fpv_num_gates;
     float fpv_gate_reward;
     int fpv_horizon;
@@ -914,6 +916,16 @@ static void compute_ekf_observations(DroneEnv* env) {
         obs[20] = tanhf(tnb_z * 0.2f);
         obs[21] = tanhf((float)e->blind_steps * 0.02f);
         obs[22] = e->thrust_scale - 1.0f;
+        if (env->task == TASK_FPV_RACE) {
+            const FpvRaceConfig* frc = (const FpvRaceConfig*)env->task_config;
+            const FpvRaceState* fsr = (const FpvRaceState*)env->task_state;
+            fpv_compute_prox6((Vec3){px, py, pz}, R, fsr->obstacles, fsr->n_obstacles,
+                -0.5f * frc->room_x, 0.5f * frc->room_x,
+                -0.5f * frc->room_y, 0.5f * frc->room_y,
+                0.0f, frc->room_z, &obs[23]);
+        } else {
+            for (int k = 23; k < OBS_SIZE; k++) obs[k] = 0.0f;
+        }
     }
 }
 
@@ -928,9 +940,11 @@ void compute_observations(DroneEnv* env) {
     }
     bool is_race = (env->task == TASK_RACE || env->task == TASK_FPV_RACE);
     if (drone_ideal_obs(env)) {
-        for (int i = 0; i < env->num_agents; i++)
+        for (int i = 0; i < env->num_agents; i++) {
             compute_drone_observations(&env->drones[i],
                 env->agents[i].observations, is_race);
+            for (int k = DRONE_OBS_SIZE; k < OBS_SIZE; k++) env->agents[i].observations[k] = 0.0f;
+        }
         return;
     }
     for (int i = 0; i < env->num_agents; i++) {
@@ -938,6 +952,7 @@ void compute_observations(DroneEnv* env) {
         float* ring = &env->obs_hist[(size_t)i * DRONE_HIST * OBS_SIZE];
         int head = env->hist_head[i];
         compute_drone_observations(&sensed, &ring[head * OBS_SIZE], is_race);
+        for (int k = DRONE_OBS_SIZE; k < OBS_SIZE; k++) ring[head * OBS_SIZE + k] = 0.0f;
         if (env->hist_fresh[i]) {
             for (int h = 0; h < DRONE_HIST; h++)
                 if (h != head) memcpy(&ring[h * OBS_SIZE], &ring[head * OBS_SIZE], OBS_SIZE * sizeof(float));
@@ -1170,6 +1185,8 @@ static void drone_fill_task_config(DroneEnv* env) {
         cfg->drone_radius = env->fpv_drone_radius;
         cfg->center_weight = env->fpv_center_weight;
         cfg->vel_cap = env->fpv_vel_cap;
+        cfg->track_diverse = env->fpv_track_diverse;
+        cfg->obstacles = env->fpv_obstacles;
         cfg->num_gates = env->fpv_num_gates;
         cfg->gate_reward = env->fpv_gate_reward;
         cfg->alpha_dist = env->race_alpha_dist;
@@ -1333,6 +1350,8 @@ void puf_init(Env* env, Dict* kwargs) {
     env->fpv_drone_radius = drone_kw(kwargs, "fpv_drone_radius", 0.05f);
     env->fpv_center_weight = drone_kw(kwargs, "fpv_center_weight", 0.0f);
     env->fpv_vel_cap = drone_kw(kwargs, "fpv_vel_cap", 0.0f);
+    env->fpv_track_diverse = (int)drone_kw(kwargs, "fpv_track_diverse", 0.0f);
+    env->fpv_obstacles = (int)drone_kw(kwargs, "fpv_obstacles", 0.0f);
     env->fpv_num_gates = (int)drone_kw(kwargs, "fpv_num_gates", 6.0f);
     env->fpv_gate_reward = drone_kw(kwargs, "fpv_gate_reward", 4.0f);
     env->fpv_horizon = (int)drone_kw(kwargs, "fpv_horizon", 1500.0f);

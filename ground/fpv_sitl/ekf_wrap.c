@@ -20,6 +20,9 @@ typedef struct {
     CtbrConfig ccfg;
     Target gates_map[EKF_MAX_GATES];
     int num_gates;
+    FpvBox obstacles[FPV_MAX_OBSTACLES];
+    int n_obstacles;
+    float room_bounds[6]; // x_min, x_max, y_min, y_max, z_min, z_max
     int action_mode;
     float cam_pitch_nom_rad;
     float angle_lim_rad;
@@ -72,6 +75,33 @@ void ekf_api_set_map(EkfHandle* h, int num_gates, const float* pos, const float*
         h->gates_map[g].radius = radius[g];
         h->gates_map[g].roll = 0.0f;
     }
+}
+
+void ekf_api_set_obstacles(EkfHandle* h, int n_obs, const float* boxes_flat) {
+    h->n_obstacles = n_obs < FPV_MAX_OBSTACLES ? (n_obs > 0 ? n_obs : 0) : FPV_MAX_OBSTACLES;
+    for (int i = 0; i < h->n_obstacles; i++) {
+        h->obstacles[i] = (FpvBox){
+            boxes_flat[6 * i + 0], boxes_flat[6 * i + 1], boxes_flat[6 * i + 2],
+            boxes_flat[6 * i + 3], boxes_flat[6 * i + 4], boxes_flat[6 * i + 5],
+        };
+    }
+}
+
+void ekf_api_set_room(EkfHandle* h, float x_min, float x_max, float y_min, float y_max,
+        float z_min, float z_max) {
+    h->room_bounds[0] = x_min; h->room_bounds[1] = x_max;
+    h->room_bounds[2] = y_min; h->room_bounds[3] = y_max;
+    h->room_bounds[4] = z_min; h->room_bounds[5] = z_max;
+}
+
+void ekf_api_get_prox6(const EkfHandle* h, float out6[6]) {
+    const FpvEkf* e = &h->ekf;
+    float R[9];
+    ekf_quat_to_R(e->quat, R);
+    fpv_compute_prox6(e->pos, R, h->obstacles, h->n_obstacles,
+        h->room_bounds[0], h->room_bounds[1],
+        h->room_bounds[2], h->room_bounds[3],
+        h->room_bounds[4], h->room_bounds[5], out6);
 }
 
 void ekf_api_reset(EkfHandle* h, const float init_pos[3], const float init_vel[3],

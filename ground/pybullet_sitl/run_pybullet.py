@@ -101,11 +101,14 @@ def run_pybullet_episode(seed, policy, ekf_lib, twr_cap=2.6, duration_s=12.0,
             g0,
         )
 
+        ekf_lib.ekf_api_set_room(ekf, -0.5 * room[0], 0.5 * room[0], -0.5 * room[1], 0.5 * room[1], 0.0, room[2])
         policy.reset()
         obs = np.zeros(23, dtype=np.float32)
+        prox6 = np.zeros(6, dtype=np.float32)
         ekf_state = np.zeros(11, dtype=np.float32)
         ekf_gidx = ctypes.c_int(g0)
         ekf_lib.ekf_api_get_obs(ekf, obs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+        ekf_lib.ekf_api_get_prox6(ekf, prox6.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
 
         cam_queue, crsf_queue, elrs_queue = deque(), deque(), deque()
         yaw_drift_rate = float(rng.uniform(-0.04, 0.04))
@@ -172,7 +175,8 @@ def run_pybullet_episode(seed, policy, ekf_lib, twr_cap=2.6, duration_s=12.0,
                 act = np.clip([a0, 6.0 * (r_des - re_) / 10.0, 6.0 * (p_des - pit_e) / 10.0, 3.0 * dyaw / 10.0],
                               -1.0, 1.0).astype(np.float32)
             else:
-                act = np.clip(policy.step(obs)[0], -1.0, 1.0).astype(np.float32)
+                p_obs = np.concatenate([obs, prox6]) if policy.obs_size == 29 else obs
+                act = np.clip(policy.step(p_obs)[0], -1.0, 1.0).astype(np.float32)
 
             elrs_queue.append((t_s + world.act_delay_ms * 1e-3, act.copy()))
             sag = world.sag_start + (world.sag_end - world.sag_start) * (tick / max(n_ticks, 1))
@@ -258,6 +262,7 @@ def run_pybullet_episode(seed, policy, ekf_lib, twr_cap=2.6, duration_s=12.0,
                     ekf_state.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                     ctypes.byref(ekf_gidx),
                 )
+            ekf_lib.ekf_api_get_prox6(ekf, prox6.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
 
             perr = float(np.linalg.norm(ekf_state[0:3] - p_true))
             if in_race:

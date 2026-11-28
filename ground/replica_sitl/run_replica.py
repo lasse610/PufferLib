@@ -13,6 +13,7 @@ Usage (from ground/):
 
 import argparse
 import ctypes
+import subprocess
 import sys
 import time
 from collections import deque
@@ -40,6 +41,17 @@ from policy import Policy  # noqa: E402
 
 REPLICA_DIR = Path("/private/var/folders/c5/53f9jh794xb4gmr2mb02brsc0000gn/T/opencode/replica")
 
+# Exact static 3D furniture boxes in apartment_1.obj living room (cx, cy, cz, hx, hy, hz)
+# Used both for MuJoCo solid collision AND (with +-3 cm tape-measure error!) for the 29-D SDF policy.
+REPLICA_FURNITURE_BOXES = np.array([
+    [ 0.25, 3.92, 0.60, 1.80, 0.54, 0.60],  # sofa_main
+    [ 1.62, 2.67, 0.41, 0.48, 0.72, 0.41],  # sofa_chaise
+    [-0.11, 2.51, 0.44, 0.48, 0.45, 0.44],  # coffee_tbl
+    [ 0.21, 1.02, 0.54, 0.78, 0.21, 0.54],  # tv_console
+    [-1.75, 4.05, 0.70, 0.24, 0.24, 0.70],  # side_lamp
+    [-3.40, 4.45, 0.95, 0.45, 0.40, 0.95],  # corner_plant
+], dtype=np.float32)
+
 
 def _px_to_ekf_norm(px_corners):
     xn = (px_corners[:, 0] - 0.5 * W) / FX_NOM
@@ -47,24 +59,65 @@ def _px_to_ekf_norm(px_corners):
     return np.column_stack([xn / TAN_HFOV2, yn / TAN_VFOV2]).reshape(-1).astype(np.float32)
 
 
-def build_replica_living_room_track(rng, map_pos_err=0.03, map_ang_err_deg=2.0, gate_roll_err_deg=1.5):
-    """6-gate indoor tinywhoop loop flying through Meta Replica apartment_1's real living room:
-    soaring over the white sectional sofa, past the sunlit blinds, across the big-screen TV,
-    and skimming over the potted plant & coffee table!"""
-    # Exact verified open coordinates inside apartment_1.obj living room (X in [-3.1, 2.9], Y in [1.3, 4.3])
-    waypoints = [
-        np.array([-2.25, 2.15, 1.38]),
-        np.array([-1.35, 3.25, 1.55]),
-        np.array([ 0.55, 3.25, 1.48]),
-        np.array([ 2.15, 2.55, 1.38]),
-        np.array([ 1.25, 1.75, 1.45]),
-        np.array([-0.65, 1.75, 1.40]),
-    ]
+def build_replica_living_room_track(rng, track="oval", map_pos_err=0.03, map_ang_err_deg=2.0, gate_roll_err_deg=1.5):
+    """Build 6-gate indoor tinywhoop circuits inside Meta Replica apartment_1's real living room:
+      - oval:       mid-height sweeping oval (original baseline)
+      - floor_oval: realistic floor-standing PVC gates (z = 0.48..0.55m, 1 sofa-height gate)
+      - figure8:    true Figure-8 S-turn reversal (left-hand & right-hand loops + height change)
+      - hairpin:    concave L-shaped corridor with tight 150-deg hairpins & floor-standing gates
+    """
+    if track == "floor_oval":
+        waypoints = [
+            np.array([-2.60, 1.95, 0.50]),  # left open floor
+            np.array([-2.35, 3.05, 0.55]),  # left-back open floor (clear of sofa & lamp!)
+            np.array([ 0.15, 2.80, 1.52]),  # high over coffee table (30+ cm above sofa!)
+            np.array([ 2.65, 3.00, 1.38]),  # right-back open lane (clears chaise & sofa!)
+            np.array([ 2.55, 1.62, 0.50]),  # right-front floor
+            np.array([-0.55, 1.62, 0.50]),  # front floor in front of TV
+        ]
+    elif track == "figure8":
+        waypoints = [
+            np.array([-2.60, 3.35, 0.55]),  # left-back floor-standing
+            np.array([ 0.00, 2.60, 1.52]),  # center upper crossing (over coffee table)
+            np.array([ 2.65, 1.60, 1.10]),  # right-front (clears sofa chaise cleanly!)
+            np.array([ 2.65, 3.45, 1.52]),  # right-back high
+            np.array([ 0.50, 1.60, 0.95]),  # front-center (clears coffee table & chaise!)
+            np.array([-2.55, 1.62, 0.52]),  # left-front floor-standing
+        ]
+    elif track == "hairpin":
+        waypoints = [
+            np.array([-2.60, 1.62, 0.52]),  # left-front floor-standing
+            np.array([ 0.10, 1.65, 0.52]),  # front straight floor-standing
+            np.array([ 2.60, 1.65, 0.54]),  # right-front floor-standing
+            np.array([ 2.65, 3.75, 1.52]),  # right-back climb (30+ cm above sofa!)
+            np.array([-0.15, 2.70, 1.48]),  # concave inner apex over coffee table
+            np.array([-2.50, 3.40, 0.58]),  # left-back dive to floor-standing gate!
+        ]
+    elif track == "all_floor_5g":
+        # 5-gate 100% ALL-FLOOR open-carpet loop (EVERY gate stands directly on floor at z=0.48m, ZERO furniture crossed!)
+        waypoints = [
+            np.array([-2.65, 1.58, 0.48]),  # left-front open floor
+            np.array([-2.45, 3.25, 0.48]),  # left-back open floor
+            np.array([-1.15, 3.05, 0.48]),  # carpet between sofa arm & coffee table
+            np.array([-0.95, 1.75, 0.48]),  # left-front of coffee table
+            np.array([ 0.85, 1.60, 0.48]),  # front-right carpet (hairpin back along front lane!)
+        ]
+    else:  # "oval"
+        waypoints = [
+            np.array([-2.25, 2.15, 1.45]),
+            np.array([-1.35, 3.25, 1.55]),
+            np.array([ 0.55, 3.25, 1.50]),
+            np.array([ 2.25, 2.55, 1.45]),
+            np.array([ 1.25, 1.75, 1.45]),
+            np.array([-0.65, 1.75, 1.45]),
+        ]
     gates_true = []
     for k, wp in enumerate(waypoints):
-        jitter = rng.uniform([-0.15, -0.10, -0.08], [0.15, 0.10, 0.08])
+        jitter = rng.uniform([-0.10, -0.08, -0.04], [0.10, 0.08, 0.04])
+        pos = wp + jitter
+        pos[2] = max(pos[2], 0.43)  # never clip bottom PVC bar into floor
         gates_true.append({
-            "pos": wp + jitter,
+            "pos": pos,
             "radius": 0.35,
             "roll": float(np.radians(gate_roll_err_deg) * rng.normal()),
         })
@@ -99,7 +152,8 @@ class ReplicaApartmentWorld(MuJoCoWhoopWorld):
     """Real 3D-scanned photorealistic Replica apartment mesh + 500 Hz MuJoCo whoop physics."""
 
     def __init__(self, gates_true, obj_path, tex_path, seed=0, analog_fx=True,
-                 all_white_gates=False, ugly_gates=False, monochrome=False, brutal_analog=True):
+                 all_white_gates=False, ugly_gates=False, monochrome=False, brutal_analog=True,
+                 extra_table_box=None):
         self.rng = np.random.default_rng(seed)
         self.room = (6.8, 4.0, 2.8)
         self.gates_true = gates_true
@@ -233,6 +287,25 @@ class ReplicaApartmentWorld(MuJoCoWhoopWorld):
                         f'contype="0" conaffinity="0"/>'
                     )
 
+        table_xml = ""
+        if extra_table_box is not None:
+            tx, ty, tz, thx, thy, thz = extra_table_box
+            leg_h = max(0.05, tz - thz)
+            legs = []
+            for sx in (-1.0, 1.0):
+                for sy in (-1.0, 1.0):
+                    lx, ly = tx + sx * (thx - 0.06), ty + sy * (thy - 0.06)
+                    legs.append(
+                        f'<geom name="furn_table_leg_{int(sx+1)}_{int(sy+1)}" type="box" '
+                        f'pos="{lx:.3f} {ly:.3f} {0.5*leg_h:.3f}" size="0.025 0.025 {0.5*leg_h:.3f}" '
+                        f'rgba="0.38 0.25 0.14 1.0" contype="1" conaffinity="1"/>'
+                    )
+            table_xml = (
+                f'<geom name="furn_over_table" type="box" pos="{tx:.3f} {ty:.3f} {tz:.3f}" '
+                f'size="{thx:.3f} {thy:.3f} {thz:.3f}" rgba="0.54 0.36 0.21 1.0" contype="1" conaffinity="1"/>'
+                + "".join(legs)
+            )
+
         xml = f"""<mujoco model="replica_apartment_whoop">
   <option timestep="0.002" integrator="RK4" gravity="0 0 -9.81"/>
   <visual>
@@ -246,15 +319,23 @@ class ReplicaApartmentWorld(MuJoCoWhoopWorld):
     <material name="led_mat" emission="0.95" specular="0.0" shininess="0.0"/>
   </asset>
   <worldbody>
-    <!-- Real Photogrammetry 3D-Scanned Apartment Visual Mesh -->
-    <geom name="replica_apt" type="mesh" mesh="replica_mesh" material="replica_mat" contype="0" conaffinity="0"/>
-    <!-- Physical room bounds matching apartment_1 living room walls/floor/ceiling -->
+    <!-- Real Photogrammetry 3D-Scanned Apartment Visual Mesh (carpet shifted to z=0.00m!) -->
+    <geom name="replica_apt" type="mesh" mesh="replica_mesh" pos="0 0 -0.176" material="replica_mat" contype="0" conaffinity="0"/>
+    <!-- Physical room bounds + SOLID furniture colliders matching apartment_1.obj (ZERO flying through sofa/table!) -->
     <geom name="floor" type="plane" pos="0 0 0" size="10 10 0.1" rgba="0 0 0 0" contype="1" conaffinity="1"/>
-    <geom name="ceil" type="box" pos="0 2.5 2.95" size="5 5 0.05" rgba="0 0 0 0" contype="1" conaffinity="1"/>
+    <geom name="ceil" type="box" pos="0 2.5 2.78" size="5 5 0.05" rgba="0 0 0 0" contype="1" conaffinity="1"/>
     <geom name="w_l" type="box" pos="-3.65 2.5 1.45" size="0.05 4.0 1.5" rgba="0 0 0 0" contype="1" conaffinity="1"/>
     <geom name="w_r" type="box" pos="3.45 2.5 1.45" size="0.05 4.0 1.5" rgba="0 0 0 0" contype="1" conaffinity="1"/>
     <geom name="w_n" type="box" pos="0.0 4.85 1.45" size="4.0 0.05 1.5" rgba="0 0 0 0" contype="1" conaffinity="1"/>
     <geom name="w_s" type="box" pos="0.0 0.85 1.45" size="4.0 0.05 1.5" rgba="0 0 0 0" contype="1" conaffinity="1"/>
+    <!-- Solid furniture measured directly from apartment_1.obj vertices -->
+    <geom name="furn_sofa_main" type="box" pos="0.25 3.92 0.60" size="1.80 0.54 0.60" rgba="0 0 0 0" contype="1" conaffinity="1"/>
+    <geom name="furn_sofa_chaise" type="box" pos="1.62 2.67 0.41" size="0.48 0.72 0.41" rgba="0 0 0 0" contype="1" conaffinity="1"/>
+    <geom name="furn_coffee_tbl" type="box" pos="-0.11 2.51 0.44" size="0.48 0.45 0.44" rgba="0 0 0 0" contype="1" conaffinity="1"/>
+    <geom name="furn_tv_console" type="box" pos="0.21 1.02 0.54" size="0.78 0.21 0.54" rgba="0 0 0 0" contype="1" conaffinity="1"/>
+    <geom name="furn_side_lamp" type="box" pos="-1.75 4.05 0.70" size="0.24 0.24 0.70" rgba="0 0 0 0" contype="1" conaffinity="1"/>
+    <geom name="furn_plant" type="box" pos="-3.40 4.45 0.95" size="0.45 0.40 0.95" rgba="0 0 0 0" contype="1" conaffinity="1"/>
+    {table_xml}
     <!-- Spectator camera inside the real living room overlooking sofa, TV, coffee table & gates -->
     <camera name="spectator" pos="-3.25 1.35 2.35" xyaxes="0.55 -0.83 0.00 0.30 0.20 0.93" fovy="72"/>
     {''.join(gate_xml)}
@@ -278,17 +359,28 @@ class ReplicaApartmentWorld(MuJoCoWhoopWorld):
 
 
 def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, takeoff_s=1.5,
-                        all_white=False, ugly_gates=False, monochrome=False, brutal_analog=True,
-                        crsf_drop_prob=0.0, detector_kind="geo", onnx_path=None, cnn_thresh=0.25, save_snap=False):
+                        track="oval", under_table=False, land_after_gates=0, all_white=False, ugly_gates=False,
+                        monochrome=False, brutal_analog=True, crsf_drop_prob=0.0, detector_kind="geo",
+                        onnx_path=None, cnn_thresh=0.25, erase_color=False, save_snap=False, record_mp4=""):
     rng = np.random.default_rng(seed)
-    gates_true, gates_map = build_replica_living_room_track(rng)
+    gates_true, gates_map = build_replica_living_room_track(rng, track=track)
+    extra_table_box = None
+    if under_table:
+        # Place a solid wooden table directly ABOVE a floor-standing gate away from the takeoff/landing pad!
+        cands = [i for i in range(len(gates_true)) if i not in (0, 1)]
+        low_idx = min(cands, key=lambda i: gates_true[i]["pos"][2])
+        gp = gates_true[low_idx]["pos"]
+        extra_table_box = np.array([gp[0], gp[1], gp[2] + 0.35 + 0.22, 0.62, 0.48, 0.04], dtype=np.float32)
     world = ReplicaApartmentWorld(
         gates_true, REPLICA_DIR / "apartment_1.obj", REPLICA_DIR / "apartment_1.png",
         seed=int(seed + 4000), analog_fx=True, all_white_gates=all_white,
         ugly_gates=ugly_gates, monochrome=monochrome, brutal_analog=brutal_analog,
+        extra_table_box=extra_table_box,
     )
+    # Realistic 1S LiHV battery voltage sag scaled to episode length (~13% sag over 30s!)
+    world.sag_end = world.sag_start - float(rng.uniform(0.08, 0.16)) * min(duration_s / 30.0, 1.5)
     if detector_kind == "geo":
-        # Add realistic +-0.008 checkerboard fisheye calibration residual when brutal_analog is on!
+        # Add realistic +-0.002 checkerboard fisheye calibration residual when brutal_analog is on!
         if brutal_analog:
             d_est = world.fisheye_D + np.array([rng.normal(0, 0.002), rng.normal(0, 0.001), 0.0, 0.0])
             detector = GeoGateDetector(onnx_path, conf_thresh=cnn_thresh, fisheye_D=d_est,
@@ -304,8 +396,8 @@ def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, tak
     gt = gates_true[g0]
     p0 = gt["pos"] - gt["normal"] * 1.35
     p0[0] = np.clip(p0[0], -3.1, 2.9)
-    p0[1] = np.clip(p0[1], 1.45, 4.2)
-    hover_target = np.array([p0[0], p0[1], gates_map[g0]["pos"][2]], dtype=np.float64)
+    p0[1] = np.clip(p0[1], 1.35, 4.2)
+    hover_target = np.array([p0[0], p0[1], max(gates_map[g0]["pos"][2], 0.45)], dtype=np.float64)
     p0 = np.array([p0[0], p0[1], 0.12], dtype=np.float64)
     to_g = gates_true[g0]["pos"] - p0
     yaw0 = float(np.arctan2(to_g[1], to_g[0]) + rng.uniform(-0.10, 0.10))
@@ -323,6 +415,14 @@ def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, tak
         m_nrm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         m_rad.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
     )
+    # Give the 29-D obstacle-aware policy the noisy (+-3cm tape-measured!) static room furniture & wall map!
+    furn_map = REPLICA_FURNITURE_BOXES.copy()
+    if extra_table_box is not None:
+        furn_map = np.vstack([furn_map, extra_table_box.reshape(1, 6)])
+    furn_map[:, :3] += rng.normal(0.0, 0.03, (len(furn_map), 3)).astype(np.float32)
+    furn_flat = np.ascontiguousarray(furn_map.ravel(), dtype=np.float32)
+    ekf_lib.ekf_api_set_obstacles(ekf, len(furn_map), furn_flat.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+    ekf_lib.ekf_api_set_room(ekf, -3.65, 3.45, 0.85, 4.85, 0.0, 2.78)
     init_p = np.ascontiguousarray(p0 + rng.normal(0.0, 0.04, 3), dtype=np.float32)
     init_v = np.zeros(3, dtype=np.float32)
     init_rpy = np.ascontiguousarray([0.0, 0.0, yaw0 + rng.normal(0.0, 0.05)], dtype=np.float32)
@@ -336,9 +436,11 @@ def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, tak
 
     policy.reset()
     obs = np.zeros(23, dtype=np.float32)
+    prox6 = np.zeros(6, dtype=np.float32)
     ekf_state = np.zeros(11, dtype=np.float32)
     ekf_gidx = ctypes.c_int(g0)
     ekf_lib.ekf_api_get_obs(ekf, obs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+    ekf_lib.ekf_api_get_prox6(ekf, prox6.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
 
     cam_queue, crsf_queue, elrs_queue = deque(), deque(), deque()
     yaw_drift_rate = float(rng.uniform(-0.04, 0.04))
@@ -365,45 +467,105 @@ def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, tak
     snaps_fpv, snaps_spec = [], []
     snap_targets = [50, 170, 310]
     in_race = False
+    phase = "TAKEOFF"  # TAKEOFF -> ACRO_RACE -> BRAKE_RETURN -> LANDING -> LANDED
     race_start_tick = 0
     lock_streak = 0
+    hover_settle = 0
+    land_z_ref = float(hover_target[2])
+    landed_hold = 0
+    last_vis_fpv = None
+    last_dets = []
+    ff = None
+    if record_mp4:
+        ff = subprocess.Popen([
+            "ffmpeg", "-y", "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
+            "-s", f"{W * 2}x{H}", "-r", "33.333", "-i", "-",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "20",
+            "-movflags", "+faststart", record_mp4,
+        ], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    for tick in range(n_ticks):
+    def _pd_hover_cmd(target_xyz, yaw_ref, max_tilt_deg, kp_xy=1.6, kd_xy=1.4, boost=0.0):
+        nonlocal z_int
+        pe = ekf_state[0:3] if tick > 0 else init_p
+        ve = ekf_state[3:6] if tick > 0 else init_v
+        re_, pit_e, yaw_e = (ekf_state[8], ekf_state[9], ekf_state[10]) if tick > 0 else (0.0, 0.0, yaw0)
+        thr_scale = float(np.clip(ekf_state[7] if tick > 0 else 1.0, 0.70, 1.35))
+        ze = target_xyz[2] - pe[2]
+        z_int = float(np.clip(z_int + ze * 0.01, -0.35, 0.45))
+        az_des = 5.5 * ze + 3.0 * z_int - 2.8 * ve[2] + boost
+        t_ratio = np.clip((1.0 + az_des / 9.81) / thr_scale, 0.45, 1.95)
+        a0 = (t_ratio - 1.0) / cap_span if t_ratio >= 1.0 else (t_ratio - 1.0)
+        ex_w, ey_w = target_xyz[0] - pe[0], target_xyz[1] - pe[1]
+        cy, sy = np.cos(yaw_e), np.sin(yaw_e)
+        ex_b, ey_b = cy * ex_w + sy * ey_w, -sy * ex_w + cy * ey_w
+        vx_b, vy_b = cy * ve[0] + sy * ve[1], -sy * ve[0] + cy * ve[1]
+        mt = np.radians(max_tilt_deg)
+        p_des = float(np.clip((kp_xy * ex_b - kd_xy * vx_b) / 9.81, -mt, mt))
+        r_des = float(np.clip(-(kp_xy * ey_b - kd_xy * vy_b) / 9.81, -mt, mt))
+        dyaw = float(((yaw_ref - yaw_e) + np.pi) % (2 * np.pi) - np.pi)
+        return np.clip([a0, 6.0 * (r_des - re_) / 10.0, 6.0 * (p_des - pit_e) / 10.0, 3.0 * dyaw / 10.0],
+                       -1.0, 1.0).astype(np.float32)
+
+    for tick in range(n_ticks + (800 if land_after_gates > 0 else 0)):
         t_s = tick * 0.01
-        if not in_race:
+        if phase == "TAKEOFF":
             p_std = float(ekf_lib.ekf_api_pos_std(ekf))
             blind_st = int(ekf_lib.ekf_api_blind_steps(ekf))
             lock_streak = lock_streak + 1 if (tick >= min_takeoff_ticks and p_std < 0.16 and blind_st <= 4) else 0
             if lock_streak >= 8 or tick >= max_takeoff_ticks:
                 in_race = True
+                phase = "ACRO_RACE"
                 race_start_tick = tick
                 policy.reset()
-        if in_race and (tick - race_start_tick) >= race_ticks:
-            break
-        if not in_race:
+        elif phase == "ACRO_RACE":
+            if land_after_gates > 0 and gates_passed >= land_after_gates and ekf_gidx.value == g0:
+                phase = "BRAKE_RETURN"
+                z_int = 0.0
+                hover_settle = 0
+            elif (tick - race_start_tick) >= race_ticks:
+                if land_after_gates > 0:
+                    phase = "BRAKE_RETURN"
+                    z_int = 0.0
+                    hover_settle = 0
+                else:
+                    break
+        elif phase == "BRAKE_RETURN":
+            pe, ve = ekf_state[0:3], ekf_state[3:6]
+            xy_err = float(np.hypot(pe[0] - hover_target[0], pe[1] - hover_target[1]))
+            spd_e = float(np.linalg.norm(ve))
+            if xy_err < 0.22 and abs(pe[2] - hover_target[2]) < 0.16 and spd_e < 0.35:
+                hover_settle += 1
+            else:
+                hover_settle = 0
+            if hover_settle >= 20:
+                phase = "LANDING"
+                land_z_ref = float(pe[2])
+        elif phase == "LANDING":
+            land_z_ref = max(0.04, land_z_ref - 0.0032)  # smooth -0.32 m/s controlled descent!
+            if ekf_state[2] < 0.085 and abs(ekf_state[5]) < 0.25:
+                phase = "LANDED"
+                crash_reason = "landed"
+                landed_hold = 0
+        elif phase == "LANDED":
+            landed_hold += 1
+            if landed_hold >= 45:
+                break
+
+        if phase == "TAKEOFF":
             frac = min(1.0, (tick + 1) / max(0.75 * min_takeoff_ticks, 1.0))
             z_ref = 0.12 + frac * (hover_target[2] - 0.12)
-            pe = ekf_state[0:3] if tick > 0 else init_p
-            ve = ekf_state[3:6] if tick > 0 else init_v
-            re_, pit_e, yaw_e = (ekf_state[8], ekf_state[9], ekf_state[10]) if tick > 0 else (0.0, 0.0, yaw0)
-            thr_scale = float(np.clip(ekf_state[7] if tick > 0 else 1.0, 0.70, 1.35))
-            ze = z_ref - pe[2]
-            z_int = float(np.clip(z_int + ze * 0.01, -0.35, 0.45))
-            az_des = 5.5 * ze + 3.0 * z_int - 2.8 * ve[2] + (1.5 if tick < 15 else 0.0)
-            t_ratio = np.clip((1.0 + az_des / 9.81) / thr_scale, 0.60, 1.85)
-            a0 = (t_ratio - 1.0) / cap_span if t_ratio >= 1.0 else (t_ratio - 1.0)
-            ex_w, ey_w = hover_target[0] - pe[0], hover_target[1] - pe[1]
-            cy, sy = np.cos(yaw_e), np.sin(yaw_e)
-            ex_b, ey_b = cy * ex_w + sy * ey_w, -sy * ex_w + cy * ey_w
-            vx_b, vy_b = cy * ve[0] + sy * ve[1], -sy * ve[0] + cy * ve[1]
-            mt = np.radians(12.0)
-            p_des = float(np.clip((1.6 * ex_b - 1.4 * vx_b) / 9.81, -mt, mt))
-            r_des = float(np.clip(-(1.6 * ey_b - 1.4 * vy_b) / 9.81, -mt, mt))
-            dyaw = float(((yaw_hover_ref - yaw_e) + np.pi) % (2 * np.pi) - np.pi)
-            act = np.clip([a0, 6.0 * (r_des - re_) / 10.0, 6.0 * (p_des - pit_e) / 10.0, 3.0 * dyaw / 10.0],
-                          -1.0, 1.0).astype(np.float32)
-        else:
-            act = np.clip(policy.step(obs)[0], -1.0, 1.0).astype(np.float32)
+            act = _pd_hover_cmd(np.array([hover_target[0], hover_target[1], z_ref]), yaw_hover_ref,
+                                max_tilt_deg=12.0, boost=(1.5 if tick < 15 else 0.0))
+        elif phase == "ACRO_RACE":
+            p_obs = np.concatenate([obs, prox6]) if policy.obs_size == 29 else obs
+            act = np.clip(policy.step(p_obs)[0], -1.0, 1.0).astype(np.float32)
+        elif phase == "BRAKE_RETURN":
+            act = _pd_hover_cmd(hover_target, yaw_hover_ref, max_tilt_deg=26.0, kp_xy=2.0, kd_xy=2.3)
+        elif phase == "LANDING":
+            act = _pd_hover_cmd(np.array([hover_target[0], hover_target[1], land_z_ref]),
+                                yaw_hover_ref, max_tilt_deg=12.0, kp_xy=1.8, kd_xy=1.6)
+        else:  # LANDED (disarmed cleanly on floor!)
+            act = np.array([-1.0, 0.0, 0.0, 0.0], dtype=np.float32)
 
         elrs_queue.append((t_s + world.act_delay_ms * 1e-3, act.copy()))
         sag = world.sag_start + (world.sag_end - world.sag_start) * (tick / max(n_ticks, 1))
@@ -416,16 +578,37 @@ def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, tak
             ncon = world.step_2ms(cmd_smooth, twr_cap=twr_cap, sag=sag)
             p_now, _, _, _ = world.get_state()
             if ncon > 0 and tick >= 25:
-                if p_now[2] < 0.08:
-                    crash_reason = "floor"
-                elif p_now[2] > 2.82:
-                    crash_reason = "ceiling"
-                elif p_now[0] < -3.55 or p_now[0] > 3.35 or p_now[1] < 0.95 or p_now[1] > 4.75:
-                    crash_reason = "wall"
+                # Inspect exact MuJoCo contact geom name (zero guessing!)
+                other_name = ""
+                for ci in range(int(world.data.ncon)):
+                    c = world.data.contact[ci]
+                    n1 = mujoco.mj_id2name(world.model, mujoco.mjtObj.mjOBJ_GEOM, int(c.geom1)) or ""
+                    n2 = mujoco.mj_id2name(world.model, mujoco.mjtObj.mjOBJ_GEOM, int(c.geom2)) or ""
+                    if n1 == "whoop_frame":
+                        other_name = n2; break
+                    if n2 == "whoop_frame":
+                        other_name = n1; break
+                _, v_now, _, _ = world.get_state()
+                v_touch = float(np.linalg.norm(v_now))
+                if phase == "LANDED" and other_name == "floor":
+                    pass  # sitting peacefully disarmed on the landing pad!
+                elif phase == "LANDING" and other_name == "floor" and v_touch < 0.75:
+                    phase = "LANDED"
+                    crash_reason = "landed"
+                    landed_hold = 0
                 else:
-                    crash_reason = "gate_bar"
-                crashed = True
-                break
+                    if other_name.startswith("furn_"):
+                        crash_reason = other_name[5:]  # sofa_main, sofa_chaise, coffee_tbl, tv_console, side_lamp, plant
+                    elif other_name == "floor" or p_now[2] < 0.08:
+                        crash_reason = "floor"
+                    elif other_name == "ceil" or p_now[2] > 2.70:
+                        crash_reason = "ceiling"
+                    elif other_name.startswith("w_"):
+                        crash_reason = "wall"
+                    else:
+                        crash_reason = "gate_bar"
+                    crashed = True
+                    break
             res = _check_gate_cross(p_now, prev_true_pos, gates_true[true_gate_idx])
             prev_true_pos = p_now.copy()
             if res == 1:
@@ -465,7 +648,10 @@ def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, tak
             t0 = time.perf_counter()
             raw_dets = detector.detect(arrived_frame)
             det_ms_list.append((time.perf_counter() - t0) * 1e3)
-            dets = [(_px_to_ekf_norm(px_c), val_d, cid_d, px_c) for _, val_d, cid_d, px_c in raw_dets]
+            dets = [(_px_to_ekf_norm(px_c), val_d, (-1 if erase_color else cid_d), px_c)
+                    for _, val_d, cid_d, px_c in raw_dets]
+            last_vis_fpv = arrived_frame
+            last_dets = dets
 
         nq = len(dets)
         if nq > 0:
@@ -489,6 +675,7 @@ def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, tak
                 ekf_state.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                 ctypes.byref(ekf_gidx),
             )
+        ekf_lib.ekf_api_get_prox6(ekf, prox6.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
 
         perr = float(np.linalg.norm(ekf_state[0:3] - p_true))
         if in_race:
@@ -509,6 +696,30 @@ def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, tak
             snaps_fpv.append(vis)
             snaps_spec.append(world.render_spectator())
 
+        if ff is not None and tick % 3 == 0 and last_vis_fpv is not None:
+            vis = last_vis_fpv.copy()
+            for _, val_d, _, px_c in last_dets:
+                ipts = np.round(px_c).astype(np.int32)
+                for k in range(4):
+                    if val_d[k]:
+                        cv2.circle(vis, (int(ipts[k, 0]), int(ipts[k, 1])), 5, (0, 255, 0), 2)
+                cv2.polylines(vis, [ipts.reshape(-1, 1, 2)], True, (0, 255, 0), 1, cv2.LINE_AA)
+            spd = float(np.linalg.norm(v_true))
+            mode = phase.replace("_", " ")
+            t_disp = max(rtick * 0.01, 0.0)
+            hud_col = (0, 255, 160) if phase == "ACRO_RACE" else ((0, 220, 255) if phase in ("BRAKE_RETURN", "LANDING") else (180, 255, 180))
+            cv2.rectangle(vis, (0, 0), (W, 34), (0, 0, 0), -1)
+            cv2.putText(vis, f"{mode:12s} | t={t_disp:4.1f}s | G:{gates_passed:2d} | {spd:3.1f}m/s | EKF:{perr*100:4.1f}cm",
+                        (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.52, hud_col, 2, cv2.LINE_AA)
+            spec = world.render_spectator()
+            cv2.rectangle(spec, (0, 0), (W, 34), (0, 0, 0), -1)
+            cv2.putText(spec, f"Replica Real Apt | Track: {track} | Bat: {sag*100:.0f}%",
+                        (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (255, 255, 255), 1, cv2.LINE_AA)
+            ff.stdin.write(np.hstack([vis, spec]).tobytes())
+
+    if ff is not None:
+        ff.stdin.close()
+        ff.wait()
     ekf_lib.ekf_api_free(ekf)
     world.close()
     return {
@@ -529,6 +740,9 @@ def main():
     ap.add_argument("--episodes", type=int, default=5)
     ap.add_argument("--duration", type=float, default=12.0)
     ap.add_argument("--seed0", type=int, default=9000)
+    ap.add_argument("--track", choices=["oval", "floor_oval", "figure8", "hairpin", "all_floor_5g"], default="oval")
+    ap.add_argument("--under-table", action="store_true", help="Place a solid wooden dining table directly over the lowest floor-standing gate!")
+    ap.add_argument("--land-after-gates", type=int, default=0, help="Autonomously brake, return to pad, and land cleanly after N gates")
     ap.add_argument("--all-white", action="store_true")
     ap.add_argument("--ugly-gates", action="store_true", help="DIY matte grey PVC tubes + discrete dotted LED beads + dark tape elbows + sag")
     ap.add_argument("--monochrome", action="store_true")
@@ -537,7 +751,9 @@ def main():
     ap.add_argument("--detector", choices=["hsv", "cnn", "geo"], default="geo")
     ap.add_argument("--onnx", default=str(GROUND / "mujoco_sitl" / "corner_geo.onnx"))
     ap.add_argument("--cnn-thresh", type=float, default=0.25)
+    ap.add_argument("--erase-color", action="store_true", help="Force color_id=-1 into unlabeled RANSAC ES-EKF")
     ap.add_argument("--save-frames", default="/private/var/folders/c5/53f9jh794xb4gmr2mb02brsc0000gn/T/opencode/replica_fpv.png")
+    ap.add_argument("--record-mp4", default="", help="Record episode 0 as real-time H.264 MP4")
     args = ap.parse_args()
 
     ekf_lib = _load_ekf_lib()
@@ -547,10 +763,13 @@ def main():
     for k in range(args.episodes):
         r = run_replica_episode(
             args.seed0 + k, policy, ekf_lib, twr_cap=args.twr_cap, duration_s=args.duration,
-            all_white=args.all_white, ugly_gates=args.ugly_gates, monochrome=args.monochrome,
-            brutal_analog=args.brutal_analog, crsf_drop_prob=args.crsf_drop,
+            track=args.track, under_table=args.under_table, land_after_gates=args.land_after_gates,
+            all_white=args.all_white, ugly_gates=args.ugly_gates,
+            monochrome=args.monochrome, brutal_analog=args.brutal_analog, crsf_drop_prob=args.crsf_drop,
             detector_kind=args.detector, onnx_path=args.onnx, cnn_thresh=args.cnn_thresh,
+            erase_color=args.erase_color,
             save_snap=(best_snaps is None and bool(args.save_frames)),
+            record_mp4=(args.record_mp4 if k == 0 else ""),
         )
         results.append(r)
         if len(r["snaps_fpv"]) >= 3 and best_snaps is None:

@@ -57,13 +57,21 @@ class Policy:
         self.reset()
 
     @classmethod
-    def load(cls, path, obs_size=23, num_actions=4, hidden=64, layers=2):
+    def load(cls, path, obs_size=None, num_actions=4, hidden=64, layers=2):
         data = np.fromfile(Path(path), dtype="<f4")
-        layout, need = weight_layout(obs_size, num_actions, hidden, layers)
-        if not (need - 7 <= data.size <= need):
+        candidates = [obs_size] if obs_size is not None else [29, 23]
+        chosen = None
+        for cand in candidates:
+            layout, need = weight_layout(cand, num_actions, hidden, layers)
+            if need - 7 <= data.size <= need:
+                chosen = (cand, layout, need)
+                break
+        if chosen is None:
+            layout, need = weight_layout(candidates[0], num_actions, hidden, layers)
             raise ValueError(
                 f"{path}: {data.size} floats, expected {need - 7}..{need} for "
-                f"obs={obs_size} atn={num_actions} hidden={hidden} layers={layers}")
+                f"obs={candidates} atn={num_actions} hidden={hidden} layers={layers}")
+        obs_size, layout, need = chosen
         data = np.concatenate([data, np.zeros(need - data.size, np.float32)])
         weights = {name: data[off:off + int(np.prod(shape))].reshape(shape)
                    for name, off, shape in layout}

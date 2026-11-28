@@ -1109,3 +1109,61 @@ static inline void ekf_update_cam_ransac(FpvEkf* e, const Target* gates, int num
         }
     }
 }
+
+// --- Static 3D Room-Obstacle SDF Proximity (shared bit-for-bit between training & deployment) ---
+#define FPV_MAX_OBSTACLES 16
+
+typedef struct {
+    float cx, cy, cz;
+    float hx, hy, hz;
+} FpvBox;
+
+static inline void fpv_prox_accum_pt(Vec3 p, const float R[9], Vec3 q, float out6[6]) {
+    float vx = q.x - p.x, vy = q.y - p.y, vz = q.z - p.z;
+    float d2 = vx * vx + vy * vy + vz * vz;
+    if (d2 < 1e-8f) {
+        for (int k = 0; k < 6; k++) out6[k] = 1.0f;
+        return;
+    }
+    float d = sqrtf(d2);
+    float prox = expf(-d / 0.55f);
+    if (prox < 1e-4f) return;
+    float inv_d = 1.0f / d;
+    float ux = vx * inv_d, uy = vy * inv_d, uz = vz * inv_d;
+    float bx = R[0] * ux + R[3] * uy + R[6] * uz;
+    float by = R[1] * ux + R[4] * uy + R[7] * uz;
+    float bz = R[2] * ux + R[5] * uy + R[8] * uz;
+    if (bx > 0.0f) out6[0] = fmaxf(out6[0], prox * bx); else out6[1] = fmaxf(out6[1], -prox * bx);
+    if (by > 0.0f) out6[2] = fmaxf(out6[2], prox * by); else out6[3] = fmaxf(out6[3], -prox * by);
+    if (bz > 0.0f) out6[4] = fmaxf(out6[4], prox * bz); else out6[5] = fmaxf(out6[5], -prox * bz);
+}
+
+static inline void fpv_compute_prox6(Vec3 p, const float R[9],
+        const FpvBox* boxes, int n_boxes,
+        float x_min, float x_max, float y_min, float y_max, float z_min, float z_max,
+        float out6[6]) {
+    for (int k = 0; k < 6; k++) out6[k] = 0.0f;
+    // Room boundary planes (floor, ceiling, 4 walls)
+    if (x_max > x_min) {
+        fpv_prox_accum_pt(p, R, (Vec3){x_min, p.y, p.z}, out6);
+        fpv_prox_accum_pt(p, R, (Vec3){x_max, p.y, p.z}, out6);
+    }
+    if (y_max > y_min) {
+        fpv_prox_accum_pt(p, R, (Vec3){p.x, y_min, p.z}, out6);
+        fpv_prox_accum_pt(p, R, (Vec3){p.x, y_max, p.z}, out6);
+    }
+    if (z_max > z_min) {
+        fpv_prox_accum_pt(p, R, (Vec3){p.x, p.y, z_min}, out6);
+        fpv_prox_accum_pt(p, R, (Vec3){p.x, p.y, z_max}, out6);
+    }
+    // Static 3D furniture / tabletop / pillar / doorway boxes
+    for (int i = 0; i < n_boxes; i++) {
+        const FpvBox* b = &boxes[i];
+        Vec3 q = {
+            fminf(fmaxf(p.x, b->cx - b->hx), b->cx + b->hx),
+            fminf(fmaxf(p.y, b->cy - b->hy), b->cy + b->hy),
+            fminf(fmaxf(p.z, b->cz - b->hz), b->cz + b->hz),
+        };
+        fpv_prox_accum_pt(p, R, q, out6);
+    }
+}

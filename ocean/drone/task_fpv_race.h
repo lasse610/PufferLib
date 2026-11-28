@@ -16,6 +16,8 @@ typedef struct {
     float gate_reward;
     float center_weight;    // 0 = flat gate reward, 0.6 = reward dead-center bullseye passage
     float vel_cap;          // >0 = smooth quadratic penalty above this speed (m/s)
+    int track_diverse;      // 0 = ovals only, 1 = ovals + figure-8 + L-hairpins + chicanes + floor-standing W-slalom
+    int obstacles;          // 0 = open room, 1 = random static 3D sofas, pillars, and overhanging tabletops!
     float alpha_dist;
     float crash_penalty;
     int horizon;
@@ -24,6 +26,8 @@ typedef struct {
 typedef struct {
     Target* gates;      // true gates (physics, crossing, what the camera sees)
     Target* gates_map;  // measured gate map the ground station believes (EKF + policy obs)
+    FpvBox obstacles[FPV_MAX_OBSTACLES]; // static 3D room furniture/obstacles (sofas, tables, pillars)
+    int n_obstacles;
     int track_id;       // increments whenever a new track is generated
     int* gate_idx;
     int* gates_passed;
@@ -87,10 +91,22 @@ static void fpv_race_close(DroneEnv* env) {
     free(env->task_config);
 }
 
-static inline bool fpv_room_crashed(const FpvRaceConfig* c, Vec3 p) {
+static inline float fpv_box_dist(Vec3 p, const FpvBox* b) {
+    float dx = fmaxf(fabsf(p.x - b->cx) - b->hx, 0.0f);
+    float dy = fmaxf(fabsf(p.y - b->cy) - b->hy, 0.0f);
+    float dz = fmaxf(fabsf(p.z - b->cz) - b->hz, 0.0f);
+    return sqrtf(dx * dx + dy * dy + dz * dz);
+}
+
+static inline bool fpv_room_crashed(const FpvRaceConfig* c, const FpvRaceState* s, Vec3 p) {
     float r = FPV_DRONE_RADIUS;
-    return p.z < r || p.z > c->room_z - r ||
-        fabsf(p.x) > 0.5f * c->room_x - r || fabsf(p.y) > 0.5f * c->room_y - r;
+    if (p.z < r || p.z > c->room_z - r ||
+        fabsf(p.x) > 0.5f * c->room_x - r || fabsf(p.y) > 0.5f * c->room_y - r)
+        return true;
+    for (int i = 0; i < s->n_obstacles; i++) {
+        if (fpv_box_dist(p, &s->obstacles[i]) < r) return true;
+    }
+    return false;
 }
 
 // Square gate crossing check: +1 = clean pass through opening in valid direction,
@@ -140,18 +156,85 @@ static void fpv_race_env_reset(DroneEnv* env) {
     float theta0 = rndf(0.0f, 2.0f * (float)M_PI, rng);
     float max_rx = 0.5f * c->room_x - FPV_WALL_MARGIN - c->gate_radius;
     float max_ry = 0.5f * c->room_y - FPV_WALL_MARGIN - c->gate_radius;
-    float rx = rndf(0.65f * max_rx, 0.95f * max_rx, rng);
-    float ry = rndf(0.65f * max_ry, 0.95f * max_ry, rng);
-    float z_lo = c->gate_radius + 0.30f;
-    float z_hi = c->room_z - c->gate_radius - 0.35f;
+    float r_lo = 0.65f;
+    float rx = rndf(r_lo * max_rx, 0.96f * max_rx, rng);
+    float ry = rndf(r_lo * max_ry, 0.96f * max_ry, rng);
+    float z_lo = c->track_diverse ? (c->gate_radius + 0.08f) : (c->gate_radius + 0.30f);
+    float z_hi = c->track_diverse ? fminf(1.45f, c->room_z - c->gate_radius - 0.35f)
+                                  : (c->room_z - c->gate_radius - 0.35f);
 
+    int topo = c->track_diverse ? (int)(rand_r(rng) % 5u) : 0;
+    float c_rot = cosf(theta0), s_rot = sinf(theta0);
+    // L-shaped hairpin + concave S-bend template (in normalized [-1, 1]^2 room coords)
+    static const float l_xy[6][2] = {
+        {-0.92f, -0.78f}, { 0.00f, -0.82f}, { 0.92f, -0.58f},
+        { 0.78f,  0.76f}, {-0.14f,  0.14f}, {-0.88f,  0.72f},
+    };
+    // All-floor technical W-slalom / sharp hairpin template
+    static const float w_xy[6][2] = {
+        {-0.92f, -0.75f}, {-0.86f,  0.72f}, {-0.08f, -0.15f},
+        { 0.85f,  0.78f}, { 0.92f, -0.70f}, { 0.05f, -0.86f},
+    };
     for (int i = 0; i < n; i++) {
-        float ang = theta0 + dir_sign * (2.0f * (float)M_PI * (float)i / (float)n +
-            rndf(-0.18f, 0.18f, rng));
-        float rscale = rndf(0.80f, 1.05f, rng);
-        float gx = clampf(rx * rscale * cosf(ang), -max_rx, max_rx);
-        float gy = clampf(ry * rscale * sinf(ang), -max_ry, max_ry);
-        float gz = rndf(z_lo, z_hi, rng);
+        float gx = 0.0f, gy = 0.0f, gz = 0.0f;
+        int idx_dir = dir_sign > 0.0f ? i : (n - 1 - i);
+        if (topo == 0) {
+            // Sweeping oval
+            float ang = theta0 + dir_sign * (2.0f * (float)M_PI * (float)i / (float)n +
+                rndf(-0.18f, 0.18f, rng));
+            float rscale = rndf(0.80f, 1.05f, rng);
+            gx = rx * rscale * cosf(ang);
+            gy = ry * rscale * sinf(ang);
+        } else if (topo == 1 && n == 6) {
+            // 3D Figure-8 (Gerono lemniscate): hard left-to-right S-turn reversals + over/under crossing!
+            float t = (float)M_PI / 6.0f + (2.0f * (float)M_PI * (float)idx_dir / 6.0f + rndf(-0.07f, 0.07f, rng));
+            float lx = rx * 0.96f * cosf(t);
+            float ly = ry * 0.94f * sinf(2.0f * t);
+            gx = c_rot * lx - s_rot * ly;
+            gy = s_rot * lx + c_rot * ly;
+        } else if (topo == 2 && n == 6) {
+            // L-shaped two-room hairpin (150-deg U-turns + straight sprint + concave doorway bend!)
+            float lx = rx * (l_xy[idx_dir][0] + rndf(-0.08f, 0.08f, rng));
+            float ly = ry * (l_xy[idx_dir][1] + rndf(-0.08f, 0.08f, rng));
+            gx = c_rot * lx - s_rot * ly;
+            gy = s_rot * lx + c_rot * ly;
+        } else if (topo == 3) {
+            // Chicane / zig-zag slalom (alternating tight inner apex and outer wall gates!)
+            float ang = theta0 + dir_sign * (2.0f * (float)M_PI * (float)i / (float)n +
+                rndf(-0.12f, 0.12f, rng));
+            float rscale = (i & 1) ? rndf(0.42f, 0.62f, rng) : rndf(0.92f, 1.05f, rng);
+            gx = rx * rscale * cosf(ang);
+            gy = ry * rscale * sinf(ang);
+        } else if (topo == 4 && n == 6) {
+            // All-floor technical W-slalom + double hairpin (trains ground-skimming precision!)
+            float lx = rx * (w_xy[idx_dir][0] + rndf(-0.08f, 0.08f, rng));
+            float ly = ry * (w_xy[idx_dir][1] + rndf(-0.08f, 0.08f, rng));
+            gx = c_rot * lx - s_rot * ly;
+            gy = s_rot * lx + c_rot * ly;
+        } else {
+            // Random arbitrary-angle indoor polygon (unpredictable 90-165 deg turns & uneven leg lengths!)
+            float ang = theta0 + dir_sign * (2.0f * (float)M_PI * (float)i / (float)n +
+                rndf(-0.34f, 0.34f, rng));
+            float rscale = rndf(0.38f, 1.06f, rng);
+            gx = rx * rscale * cosf(ang);
+            gy = ry * rscale * sinf(ang);
+        }
+        gx = clampf(gx, -max_rx, max_rx);
+        gy = clampf(gy, -max_ry, max_ry);
+        if (c->track_diverse) {
+            // Realistic living-room heights: floor-standing (0.43..0.60m) & chair/table (0.70..1.45m)
+            if (topo == 1 && n == 6 && (idx_dir == 1 || idx_dir == 4)) {
+                gz = (idx_dir == 1) ? rndf(1.25f, z_hi, rng) : rndf(z_lo, z_lo + 0.10f, rng);
+            } else if (topo == 3) {
+                gz = (i & 1) ? rndf(z_lo, z_lo + 0.15f, rng) : rndf(0.95f, z_hi, rng);
+            } else if (topo == 4) {
+                gz = rndf(z_lo, z_lo + 0.12f, rng); // 100% floor-standing track!
+            } else {
+                gz = (rndf(0.0f, 1.0f, rng) < 0.60f) ? rndf(z_lo, z_lo + 0.25f, rng) : rndf(0.70f, z_hi, rng);
+            }
+        } else {
+            gz = rndf(z_lo, z_hi, rng);
+        }
         s->gates[i] = (Target){0};
         s->gates[i].pos = (Vec3){gx, gy, gz};
         s->gates[i].radius = c->gate_radius;
@@ -234,6 +317,84 @@ static void fpv_race_env_reset(DroneEnv* env) {
         }
         env->fpv_clutter[env->fpv_n_clutter++] = t;
     }
+
+    // Static 3D room furniture / obstacle boxes (sofas, coffee tables, pillars, overhanging tabletops!)
+    // On 70% of tracks when enabled, spawn 2..4 solid boxes guaranteed clear of all gate openings & legs.
+    s->n_obstacles = 0;
+    if (c->obstacles && rndf(0.0f, 1.0f, rng) < 0.70f) {
+        int n_target = 2 + (int)(rand_r(rng) % 3u); // 2..4 realistic room obstacles
+        for (int oi = 0; oi < n_target && s->n_obstacles < FPV_MAX_OBSTACLES; oi++) {
+            int kind = oi % 3; // 0: sofa/coffee-table under/beside leg, 1: tall pillar/lamp, 2: overhanging tabletop!
+            for (int tries = 0; tries < 20; tries++) {
+                FpvBox b = {0};
+                if (kind == 0) {
+                    // Low sofa / coffee table sitting on the floor near a random leg midpoint
+                    int leg = (int)(rand_r(rng) % (unsigned int)n);
+                    Vec3 a = s->gates[leg].pos, d = s->gates[(leg + 1) % n].pos;
+                    float frac = rndf(0.30f, 0.70f, rng);
+                    Vec3 mid = add3(a, scalmul3(sub3(d, a), frac));
+                    float hx = rndf(0.35f, 0.85f, rng), hy = rndf(0.30f, 0.65f, rng);
+                    float lat = (rand_r(rng) & 1) ? 1.0f : -1.0f;
+                    float cx = mid.x, cy = mid.y, top_z = 0.0f;
+                    if (mid.z > 0.85f && rndf(0.0f, 1.0f, rng) < 0.65f) {
+                        top_z = rndf(0.40f, fminf(0.98f, mid.z - 0.30f), rng);
+                        cx += rndf(-0.30f, 0.30f, rng);
+                        cy += rndf(-0.30f, 0.30f, rng);
+                    } else {
+                        Vec3 dir = sub3(d, a); dir.z = 0.0f;
+                        float dl = fmaxf(norm3(dir), 1e-4f);
+                        float px = -dir.y / dl, py = dir.x / dl;
+                        float off = fmaxf(hx, hy) + rndf(0.40f, 0.80f, rng);
+                        cx = mid.x + lat * px * off;
+                        cy = mid.y + lat * py * off;
+                        top_z = rndf(0.45f, 1.15f, rng);
+                    }
+                    b = (FpvBox){cx, cy, 0.5f * top_z, hx, hy, 0.5f * top_z};
+                } else if (kind == 1) {
+                    // Tall pillar / floor lamp / wall divider beside a leg
+                    int leg = (int)(rand_r(rng) % (unsigned int)n);
+                    Vec3 a = s->gates[leg].pos, d = s->gates[(leg + 1) % n].pos;
+                    Vec3 mid = add3(a, scalmul3(sub3(d, a), rndf(0.28f, 0.72f, rng)));
+                    Vec3 dir = sub3(d, a); dir.z = 0.0f;
+                    float dl = fmaxf(norm3(dir), 1e-4f);
+                    float px = -dir.y / dl, py = dir.x / dl;
+                    float lat = (rand_r(rng) & 1) ? 1.0f : -1.0f;
+                    float hx = rndf(0.18f, 0.35f, rng), hy = rndf(0.18f, 0.35f, rng);
+                    float off = fmaxf(hx, hy) + rndf(0.45f, 0.90f, rng);
+                    float top_z = rndf(1.25f, c->room_z, rng);
+                    b = (FpvBox){mid.x + lat * px * off, mid.y + lat * py * off, 0.5f * top_z, hx, hy, 0.5f * top_z};
+                } else {
+                    // Overhanging tabletop right ABOVE a low/floor-standing gate (trains under-table flying!)
+                    int gi = (int)(rand_r(rng) % (unsigned int)n);
+                    const Target* g = &s->gates[gi];
+                    if (g->pos.z > 0.72f) continue;
+                    float hx = rndf(0.45f, 0.80f, rng), hy = rndf(0.40f, 0.70f, rng);
+                    float z_bot = g->pos.z + g->radius + rndf(0.18f, 0.32f, rng);
+                    float hz = 0.05f;
+                    if (z_bot + 2.0f * hz >= c->room_z - 0.15f) continue;
+                    b = (FpvBox){g->pos.x + rndf(-0.18f, 0.18f, rng), g->pos.y + rndf(-0.18f, 0.18f, rng),
+                                 z_bot + hz, hx, hy, hz};
+                }
+                // Verify strict clearance against ALL gates and ALL straight-line flight chords!
+                int ok = 1;
+                for (int gi = 0; gi < n && ok; gi++) {
+                    float gd = fpv_box_dist(s->gates[gi].pos, &b);
+                    float min_gd = (kind == 2) ? (c->gate_radius + 0.16f) : (c->gate_radius + 0.30f);
+                    if (gd < min_gd) ok = 0;
+                    Vec3 a = s->gates[gi].pos, d = s->gates[(gi + 1) % n].pos;
+                    for (int si = 1; si <= 7 && ok; si++) {
+                        float u = (float)si / 8.0f;
+                        Vec3 pt = add3(a, scalmul3(sub3(d, a), u));
+                        if (fpv_box_dist(pt, &b) < (kind == 2 ? 0.18f : 0.32f)) ok = 0;
+                    }
+                }
+                if (ok) {
+                    s->obstacles[s->n_obstacles++] = b;
+                    break;
+                }
+            }
+        }
+    }
 }
 
 static inline Quat fpv_spawn_quat(float yaw, unsigned int* rng) {
@@ -267,10 +428,16 @@ static void fpv_race_reset(DroneEnv* env, Drone* agent, int idx) {
             p.x += rndf(-0.15f, 0.15f, rng);
             p.y += rndf(-0.15f, 0.15f, rng);
             p.z += rndf(-0.12f, 0.12f, rng);
+            float z_min_sp = c->track_diverse ? 0.28f : 0.45f;
             ok = fabsf(p.x) < 0.5f * c->room_x - 0.45f && fabsf(p.y) < 0.5f * c->room_y - 0.45f &&
-                 p.z > 0.45f && p.z < c->room_z - 0.45f;
+                 p.z > z_min_sp && p.z < c->room_z - 0.45f;
             for (int k = 0; k < c->num_gates && ok; k++)
                 if (k != g && norm3(sub3(p, s->gates[k].pos)) < 0.6f) ok = 0;
+            for (int k = 0; k < s->n_obstacles && ok; k++) {
+                if (fpv_box_dist(p, &s->obstacles[k]) < 0.25f) ok = 0;
+                Vec3 mid_sp = scalmul3(add3(p, gate->pos), 0.5f);
+                if (fpv_box_dist(mid_sp, &s->obstacles[k]) < 0.20f) ok = 0;
+            }
         }
         if (!ok) {
             const Target* prev = &s->gates[(g - 1 + c->num_gates) % c->num_gates];
@@ -316,7 +483,7 @@ static float fpv_race_reward(DroneEnv* env, Drone* agent, int idx, StepCache* ca
 
     s->vel_sum[idx] += cache->vel;
 
-    if (fpv_room_crashed(c, agent->state.pos)) {
+    if (fpv_room_crashed(c, s, agent->state.pos)) {
         s->crashed[idx] = 1;
         return -c->crash_penalty;
     }
@@ -325,6 +492,18 @@ static float fpv_race_reward(DroneEnv* env, Drone* agent, int idx, StepCache* ca
     if (c->vel_cap > 0.0f && cache->vel > c->vel_cap) {
         float over = cache->vel - c->vel_cap;
         reward -= 0.025f * over * over;
+    }
+    // Smooth dense clearance gradient pushing the drone >= 28 cm clear of static furniture/tabletops!
+    if (s->n_obstacles > 0) {
+        float dmin = 1e9f;
+        for (int i = 0; i < s->n_obstacles; i++) {
+            float d = fpv_box_dist(agent->state.pos, &s->obstacles[i]);
+            if (d < dmin) dmin = d;
+        }
+        if (dmin < 0.24f) {
+            float pen = (0.24f - dmin) / 0.24f;
+            reward -= 0.025f * pen * pen;
+        }
     }
     float off_frac = 0.0f;
     int res = fpv_check_gate(agent->state.pos, agent->prev_pos, &s->gates[s->gate_idx[idx]],
