@@ -153,7 +153,7 @@ static const DroneProfile DRONE_PROFILES[] = {
     // PROFILE_MOBULA8: 85 mm 2S brushless tiny whoop (Happymodel Mobula8 V3, X14 G473 AIO:
     // 42 g dry + 30 g 2S 550mAh = 72 g AUW, 42.5 mm arm, EX1103 11000KV, 2" Gemfan 2023-3, TWR ~4.5g).
     {0.072f, 4.8e-5f, 4.8e-5f, 8.5e-5f, 0.0425f, 4.0e-10f, 0.0f,
-     0.008f, 0.045f, 45000.0f, 22.0f, 35.0f, 0.025f},
+     0.008f, 0.045f, 45000.0f, 20.0f, 35.0f, 0.025f},
 };
 #define NUM_DRONE_PROFILES 4
 
