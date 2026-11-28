@@ -195,11 +195,11 @@ def measure_capture_latency(device: int | str = 0, trials: int = 12):
 
 
 def run_calibrate_walk(cfg: dict, out_path: str, device: int | str, crsf_port: str | None,
-                       detector, duration_s: float = 25.0):
+                       detector, baud: int = 921600, duration_s: float = 25.0):
     """Props-off 25s hand-walk recording -> Gauss-Newton refinement of gate poses + camera mount."""
     cap = AnalogCaptureThread(device=device)
     cap.start()
-    link = CrsfLink(crsf_port) if crsf_port else None
+    link = CrsfLink(crsf_port, baud=baud) if crsf_port else None
     walk_frames = []
     seq = 0
     t0 = time.monotonic()
@@ -637,6 +637,7 @@ def main():
     ap.add_argument("--checkpoint", default="", help="Policy .bin checkpoint (23-D or 29-D)")
     ap.add_argument("--device", default="0", help="USB capture device index or path (default 0)")
     ap.add_argument("--crsf-port", default="", help="Serial port for full-duplex CRSF link (empty = dry-run)")
+    ap.add_argument("--baud", type=int, default=921600, help="CRSF serial baud rate (921600 for Ranger Micro/Nano USB-CRSF)")
     ap.add_argument("--detector", choices=["geo", "cnn"], default="geo")
     ap.add_argument("--onnx", default=str(GROUND / "mujoco_sitl" / "corner_geo_ugly.onnx"))
     ap.add_argument("--thresh", type=float, default=0.25)
@@ -658,14 +659,14 @@ def main():
     detector = build_detector(cfg, args.detector, args.onnx, args.thresh)
 
     if args.calibrate_walk:
-        run_calibrate_walk(cfg, args.calibrate_walk, dev, args.crsf_port or None, detector)
+        run_calibrate_walk(cfg, args.calibrate_walk, dev, args.crsf_port or None, detector, baud=args.baud)
         return
 
     if not args.checkpoint:
         raise SystemExit("--checkpoint is required for --bench / --fly")
     ekf_lib = _load_ekf_lib()
     policy = Policy.load(args.checkpoint)
-    link = CrsfLink(args.crsf_port) if args.crsf_port else None
+    link = CrsfLink(args.crsf_port, baud=args.baud) if args.crsf_port else None
     ctrl = SafetyController(cfg, policy, detector, ekf_lib, link, dry_run=(args.bench or not args.fly))
 
     def _sig_handler(signum, _frame):
