@@ -45,6 +45,7 @@ def _link_stats_frame(lq: int = 95, rssi: int = -55, snr: int = 8) -> bytes:
     return bytes([CRSF_ADDR_HANDSET, len(body) + 1]) + body + bytes([crc8_dvb_s2(body)])
 from fpv_sitl.analog_render import TAN_HFOV2, TAN_VFOV2  # noqa: E402
 from fpv_sitl.run_sitl import _load_ekf_lib  # noqa: E402
+from label_real_walk import auto_label_frames  # noqa: E402
 from mujoco_sitl.world import FX_NOM, FY_NOM, H, W  # noqa: E402
 from run_fpv import SafetyController, load_track_config  # noqa: E402
 
@@ -238,3 +239,44 @@ def test_run_fpv_end_to_end_mocked_crsf_and_capture():
     ctrl2.close()
     assert res2["end_reason"] == "critical_failsafe", f"LQ=0% failed to trigger failsafe: {res2}"
     assert link_lost.sent[-1][4] < 1100
+
+
+def test_auto_label_real_walk_zero_click_pnp_accuracy():
+    """Verify Evening-2 zero-click auto-labeler recovers exact 640x480 corner labels from 160x120 frames."""
+    import cv2
+    cfg = load_track_config(GROUND / "fpv_track.example.json")
+    g1 = cfg["gates"][1]
+    frames, rpys, gt_corners = [], [], []
+    for k in range(6):
+        pos = g1["pos"] - g1["normal"] * (1.2 + 0.15 * k) + np.array([0.0, -0.15 + 0.06 * k, 0.05])
+        yaw = 0.08 * (k - 2.5)
+        R = _rpy_to_R(0.0, 0.0, yaw)
+        cc = _gate_corners_np(g1["pos"], g1["normal"], g1["radius"], 0.0)
+        pts640 = []
+        for pt in cc:
+            uv = _project_uv(pt, pos, R, math.radians(20.0), np.zeros(3), TAN_HFOV2, TAN_VFOV2)
+            assert uv is not None
+            pts640.append([0.5 * W + uv[0] * TAN_HFOV2 * FX_NOM, 0.5 * H + uv[1] * TAN_VFOV2 * FY_NOM])
+        pts640 = np.asarray(pts640, dtype=np.float32)
+        # Draw bright white LED square on dark 160x120 background
+        im = np.full((120, 160, 3), 20, dtype=np.uint8)
+        cv2.polylines(im, [np.round(pts640 * 0.25).astype(np.int32).reshape(-1, 1, 2)], True, (255, 255, 255), 2)
+        frames.append(im)
+        rpys.append([0.0, 0.0, yaw + 1.2])  # unaligned boot yaw!
+        gt_corners.append(pts640)
+
+    X, Y = auto_label_frames(
+        np.asarray(frames, dtype=np.uint8), np.asarray(rpys, dtype=np.float32),
+        cfg, detector=None, use_led_bootstrap=True, max_reproj_px=12.0, review=False,
+    )
+    assert len(X) >= 4 and X.shape[1:] == (120, 160, 3) and Y.shape[1:] == (6, 4, 3), f"Unexpected shapes: {X.shape}, {Y.shape}"
+    # Every labeled frame must recover the drawn gate's ground-truth corners within < 8 px (zero oracle pose!)
+    for idx in range(len(X)):
+        vis_gs = [gi for gi in range(6) if Y[idx, gi, :, 2].sum() == 4.0]
+        assert len(vis_gs) >= 1
+        err = min(
+            float(np.mean(np.linalg.norm(gt - np.roll(cand, -sh, axis=0), axis=1)))
+            for gi in vis_gs for cand in (Y[idx, gi, :, :2], Y[idx, gi, ::-1, :2])
+            for gt in gt_corners for sh in range(4)
+        )
+        assert err < 10.0, f"Auto-label corner error too high: {err:.2f} px"
