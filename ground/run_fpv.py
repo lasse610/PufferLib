@@ -48,6 +48,7 @@ from calibrate_map import calibrate_gate_map  # noqa: E402
 from crsf import CRSF_ADDR_TRANSMITTER, CrsfLink  # noqa: E402
 from fpv_sitl.analog_render import TAN_HFOV2, TAN_VFOV2  # noqa: E402
 from fpv_sitl.run_sitl import _load_ekf_lib  # noqa: E402
+from hud import DigitalTwinHUD  # noqa: E402
 from mujoco_sitl.cnn_detector import CnnGateDetector  # noqa: E402
 from mujoco_sitl.geo_detector import GeoGateDetector  # noqa: E402
 from mujoco_sitl.world import FX_NOM, FY_NOM, H, W  # noqa: E402
@@ -503,7 +504,8 @@ class SafetyController:
         self.ekf_lib.ekf_api_free(self.ekf)
 
     def run_flight(self, cap, target_laps: int = 3, max_s: float = 30.0,
-                   log_csv: str = "", tick_sleep: bool = True) -> dict:
+                   log_csv: str = "", tick_sleep: bool = True,
+                   human_best_lap_s: float | None = None) -> dict:
         pad = self.cfg.get("launch_pad", {})
         g0 = int(pad.get("start_gate_idx", 0)) % self.ng
         pad_xy = np.asarray(pad.get("xy", [0.0, 0.0]), dtype=np.float64)
@@ -590,6 +592,11 @@ class SafetyController:
         race_t0 = 0.0
         t0_loop = time.monotonic()
         last_vis_frm = np.zeros((H, W, 3), dtype=np.uint8)
+        last_det_ms = 0.0
+        hud = DigitalTwinHUD(
+            self.cfg["gates"], self.room_bounds, self.cfg.get("obstacles", []),
+            human_best_lap_s=human_best_lap_s,
+        ) if self.show_gui else None
 
         csv_fp = open(log_csv, "w", newline="") if log_csv else None
         csv_wr = csv.writer(csv_fp) if csv_fp else None
@@ -821,7 +828,9 @@ class SafetyController:
                     cam_field = "odd"
 
                 if has_cam and frm is not None and self.detector is not None:
+                    t_d0 = time.perf_counter()
                     raw = self.detector.detect(frm, field=cam_field) if isinstance(self.detector, GeoGateDetector) else self.detector.detect(frm)
+                    last_det_ms = (time.perf_counter() - t_d0) * 1e3
                     dets = [(_px_to_ekf_norm(px), val, -1, px) for _, val, _, px in raw]
 
                 nq = len(dets)
@@ -859,13 +868,16 @@ class SafetyController:
 
                 # 6. UNCONDITIONAL kill-key polling every tick (never dead on camera freeze! R2-C4)
                 if self.show_gui:
-                    if tick % 3 == 0:
-                        vis = last_vis_frm.copy()
-                        for _, _, _, px in dets:
-                            cv2.polylines(vis, [np.round(px).astype(np.int32).reshape(-1, 1, 2)], True, (0, 255, 0), 2)
-                        cv2.putText(vis, f"{phase} | G:{gates_passed} | V:{vbat:.2f}V | LQ:{lq}% | std:{p_std*100:.0f}cm",
-                                    (8, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 160), 2)
-                        cv2.imshow("Autonomous FPV Ground Station (SPACE=KILL, L=LAND)", vis)
+                    if tick % 3 == 0 and hud is not None:
+                        t_disp = (now - race_t0) if race_t0 > 0.0 else 0.0
+                        panel = hud.render(
+                            last_vis_frm, dets, phase, t_disp, gates_passed,
+                            ekf_state[0:3], ekf_state[3:6], float(ekf_state[10]),
+                            ekf_gidx.value, prox6=prox6, vbat=vbat, lq=lq,
+                            ekf_metric_cm=p_std * 100.0, ekf_metric_label="EKF STD",
+                            det_ms=last_det_ms,
+                        )
+                        cv2.imshow("Autonomous FPV Ground Station (SPACE=KILL, L=LAND)", panel)
                     key = cv2.waitKey(1) & 0xFF
                     if key in (27, ord(" "), ord("q")):
                         end_reason = "operator_kill"
@@ -902,6 +914,7 @@ def main():
     ap.add_argument("--thresh", type=float, default=0.25)
     ap.add_argument("--dual-field", action="store_true", help="Unpack both 480i fields on 30fps UVC receivers for 60Hz vision")
     ap.add_argument("--laps", type=int, default=3, help="Target laps before autonomous brake & land (0 = hover & land test)")
+    ap.add_argument("--human-lap", type=float, default=0.0, help="Optional human best lap time (s) for live +/- split HUD")
     ap.add_argument("--max-s", type=float, default=30.0)
     ap.add_argument("--log-csv", default="")
     ap.add_argument("--bench", action="store_true", help="Props-off interactive bench check (CRSF sticks + telemetry + vision)")
@@ -958,7 +971,8 @@ def main():
     cap = AnalogCaptureThread(device=dev)
     cap.start()
     try:
-        ctrl.run_flight(cap, target_laps=args.laps, max_s=args.max_s, log_csv=args.log_csv)
+        ctrl.run_flight(cap, target_laps=args.laps, max_s=args.max_s, log_csv=args.log_csv,
+                        human_best_lap_s=(args.human_lap if args.human_lap > 0 else None))
     finally:
         ctrl.close()
         cap.stop()
