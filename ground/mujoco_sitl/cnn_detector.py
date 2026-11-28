@@ -1,8 +1,7 @@
-"""Fast (~2 ms CPU, zero PyTorch dependency!) 6-channel ONNX Gate-Corner CNN via cv2.dnn.
+"""Fast (~3 ms CPU, zero PyTorch dependency!) 6-channel ONNX Gate-Corner CNN via cv2.dnn.
 
-Takes any 640x480 interlaced analog frame -> bob-deinterlaces to 160x120 -> runs
-corner_net.onnx -> 3x3 NMS + soft-argmax per gate channel (6 channels, up to 4 corner
-peaks each) -> outputs exact [(uv[8], valid[4], color_id, px_corners[4,2]), ...] for EKF!
+Includes strict convex-quad geometry validation + automatic 3-corner fallback (kills bow-tie
+and concave false quads before they ever reach the 16-state ES-EKF!).
 """
 
 import cv2
@@ -12,7 +11,8 @@ W, H = 640, 480
 HM_H, HM_W = 60, 80
 
 
-def _extract_peaks(hm_1ch, thresh=0.35, max_k=4):
+def _extract_peaks(hm_1ch, thresh=0.25, max_k=5):
+    """3x3 NMS (1.5-cell spacing so oblique/distant gates stay resolved) + soft-argmax."""
     pad = np.pad(hm_1ch, 1, mode="constant", constant_values=-1.0)
     m = hm_1ch
     is_max = (
@@ -29,7 +29,7 @@ def _extract_peaks(hm_1ch, thresh=0.35, max_k=4):
     peaks = []
     for idx in order:
         cy, cx, cf = int(ys[idx]), int(xs[idx]), float(vals[idx])
-        if any((cx - p[3]) ** 2 + (cy - p[4]) ** 2 < 6.25 for p in peaks):
+        if any((cx - p[3]) ** 2 + (cy - p[4]) ** 2 < 2.25 for p in peaks):
             continue
         y0, y1 = max(0, cy - 1), min(HM_H, cy + 2)
         x0, x1 = max(0, cx - 1), min(HM_W, cx + 2)
@@ -44,8 +44,50 @@ def _extract_peaks(hm_1ch, thresh=0.35, max_k=4):
     return [(p[0], p[1], p[2]) for p in peaks]
 
 
+def _order_and_validate_quad(pts4):
+    """Sort 4 points CCW around centroid and verify strict convexity + non-degenerate shape."""
+    c = pts4.mean(axis=0)
+    ang = np.arctan2(pts4[:, 1] - c[1], pts4[:, 0] - c[0])
+    ord_ = np.argsort(ang)
+    q = pts4[ord_]
+    # Cross products of consecutive edges must all share the same sign (strictly convex!)
+    cross = []
+    sides = []
+    for k in range(4):
+        e1 = q[(k + 1) & 3] - q[k]
+        e2 = q[(k + 2) & 3] - q[(k + 1) & 3]
+        cross.append(float(e1[0] * e2[1] - e1[1] * e2[0]))
+        sides.append(float(np.hypot(e1[0], e1[1])))
+    if not (all(v > 0.0 for v in cross) or all(v < 0.0 for v in cross)):
+        return None, None
+    area = 0.5 * abs(sum(float(q[k, 0] * q[(k + 1) & 3, 1] - q[(k + 1) & 3, 0] * q[k, 1]) for k in range(4)))
+    s_min, s_max = min(sides), max(sides)
+    if area < 140.0 or s_min < 10.0 or (s_min / max(s_max, 1e-3)) < 0.14:
+        return None, None
+    return q, ord_
+
+
+def _complete_3_corners(pts3):
+    """Parallelogram completion from 3 visible gate corners -> valid convex 4-corner quad."""
+    d01 = float(np.sum((pts3[0] - pts3[1]) ** 2))
+    d12 = float(np.sum((pts3[1] - pts3[2]) ** 2))
+    d20 = float(np.sum((pts3[2] - pts3[0]) ** 2))
+    if d01 >= d12 and d01 >= d20:
+        p_miss = pts3[0] + pts3[1] - pts3[2]
+    elif d12 >= d01 and d12 >= d20:
+        p_miss = pts3[1] + pts3[2] - pts3[0]
+    else:
+        p_miss = pts3[2] + pts3[0] - pts3[1]
+    all4 = np.vstack([pts3, p_miss[None, :]]).astype(np.float32)
+    q, ord_ = _order_and_validate_quad(all4)
+    if q is None:
+        return None, None
+    val4 = [1, 1, 1, 0]
+    return q, [val4[int(k)] for k in ord_]
+
+
 class CnnGateDetector:
-    def __init__(self, onnx_path, conf_thresh=0.38):
+    def __init__(self, onnx_path, conf_thresh=0.26):
         self.net = cv2.dnn.readNetFromONNX(str(onnx_path))
         self.conf_thresh = conf_thresh
 
@@ -58,47 +100,38 @@ class CnnGateDetector:
 
         detections = []
         for g in range(6):
-            peaks = _extract_peaks(hm[g], thresh=self.conf_thresh, max_k=4)
+            peaks = _extract_peaks(hm[g], thresh=self.conf_thresh, max_k=5)
             n = len(peaks)
             if n < 3:
                 continue
             pts = np.array([[p[0], p[1]] for p in peaks], dtype=np.float32)
             confs = [p[2] for p in peaks]
-            if n == 4:
-                c = pts.mean(axis=0)
-                ang = np.arctan2(pts[:, 1] - c[1], pts[:, 0] - c[0])
-                ord_ = np.argsort(ang)
-                pts_q = pts[ord_]
-                val_q = [1, 1, 1, 1]
-            elif n == 3:
-                # Identify the diagonal pair (longest side of the 3-corner triangle) to complete
-                # the missing 4th corner via parallelogram -> exact cyclic CCW order!
-                d01 = float(np.sum((pts[0] - pts[1]) ** 2))
-                d12 = float(np.sum((pts[1] - pts[2]) ** 2))
-                d20 = float(np.sum((pts[2] - pts[0]) ** 2))
-                if d01 >= d12 and d01 >= d20:
-                    p_miss = pts[0] + pts[1] - pts[2]
-                elif d12 >= d01 and d12 >= d20:
-                    p_miss = pts[1] + pts[2] - pts[0]
-                else:
-                    p_miss = pts[2] + pts[0] - pts[1]
-                all4 = np.vstack([pts, p_miss[None, :]])
-                val4 = [1, 1, 1, 0]
-                c = all4.mean(axis=0)
-                ang = np.arctan2(all4[:, 1] - c[1], all4[:, 0] - c[0])
-                ord_ = np.argsort(ang)
-                pts_q = all4[ord_]
-                val_q = [val4[k] for k in ord_]
-            else:
-                # 2 visible corners (edge of a clipped gate): pack with 2 invalid slots
-                mid = pts.mean(axis=0)
-                all4 = np.vstack([pts[0], pts[1], mid, mid]).astype(np.float32)
-                pts_q = all4
-                val_q = [1, 1, 0, 0]
 
-            area = float(np.mean(confs)) * n
+            pts_q, val_q, score = None, None, 0.0
+            if n >= 4:
+                # Try top-4 corners first; if non-convex (e.g. 1 false peak on floor), try 4-subsets or top-3!
+                q, _ = _order_and_validate_quad(pts[:4])
+                if q is not None:
+                    pts_q, val_q, score = q, [1, 1, 1, 1], float(np.mean(confs[:4])) * 4.0
+                elif n == 5:
+                    for drop in range(4):
+                        sub = np.delete(pts[:5], drop, axis=0)
+                        q, _ = _order_and_validate_quad(sub)
+                        if q is not None:
+                            sc_sub = [confs[k] for k in range(5) if k != drop]
+                            pts_q, val_q, score = q, [1, 1, 1, 1], float(np.mean(sc_sub)) * 4.0
+                            break
+            if pts_q is None:
+                # Fallback to top-3 corners + parallelogram completion
+                q, vq = _complete_3_corners(pts[:3])
+                if q is not None:
+                    pts_q, val_q, score = q, vq, float(np.mean(confs[:3])) * 3.0
+
+            if pts_q is None:
+                continue
+
             uv_dummy = np.column_stack([pts_q[:, 0] / (0.5 * W) - 1.0, pts_q[:, 1] / (0.5 * H) - 1.0]).reshape(-1).astype(np.float32)
-            detections.append((area, uv_dummy, val_q, g, pts_q))
+            detections.append((score, uv_dummy, val_q, g, pts_q))
 
         detections.sort(key=lambda d: -d[0])
         return [(d[1], d[2], d[3], d[4]) for d in detections]

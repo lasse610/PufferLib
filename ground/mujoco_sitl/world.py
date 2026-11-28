@@ -51,7 +51,7 @@ def _mat_to_quat_wxyz(R):
 
 def build_apartment_xml(gates_true, room=(7.0, 6.0, 2.5), mass=0.030, inertia=(1.5e-5, 1.5e-5, 2.6e-5),
                         com_off=(0.0, 0.0, 0.0), cam_pitch_deg=20.0, mount_yaw_deg=0.0, mount_roll_deg=0.0,
-                        hard_lighting=False):
+                        hard_lighting=False, all_white_gates=False, partition_wall=False):
     hx, hy, hz = 0.5 * room[0], 0.5 * room[1], room[2]
 
     # Compute onboard camera xyaxes in MuJoCo body FLU frame:
@@ -73,7 +73,7 @@ def build_apartment_xml(gates_true, room=(7.0, 6.0, 2.5), mass=0.030, inertia=(1
     gate_xml = []
     for gid, g in enumerate(gates_true):
         cc = gate_corners(g["pos"], g["normal"], g["radius"], g.get("roll", 0.0))
-        col_rgba = _bgr_to_rgba(GATE_BGR[gid % len(GATE_BGR)], 1.0, 1.0)
+        col_rgba = "0.96 0.96 0.96 1.0" if all_white_gates else _bgr_to_rgba(GATE_BGR[gid % len(GATE_BGR)], 1.0, 1.0)
         # 4 physical 3D tubular bars (bar radius = 0.022 m -> clear inner opening ~0.656 m)
         bar_r = 0.022
         # Top (0-1), Right (1-2), Left (3-0) in RGB color; Bottom (2-3) in bright white!
@@ -114,6 +114,13 @@ def build_apartment_xml(gates_true, room=(7.0, 6.0, 2.5), mass=0.030, inertia=(1
     <geom name="poster_blu" type="box" pos="1.5 {hy - 0.015:.3f} 1.55" size="0.34 0.01 0.28" rgba="0.12 0.28 0.94 1" contype="0" conaffinity="0"/>
     <geom name="poster_yel" type="box" pos="-1.7 {-hy + 0.015:.3f} 1.50" size="0.32 0.01 0.30" rgba="0.95 0.86 0.10 1" contype="0" conaffinity="0"/>
     <geom name="rug_cyn" type="box" pos="0.0 0.0 0.005" size="0.95 0.70 0.005" rgba="0.18 0.75 0.82 1" contype="0" conaffinity="0"/>
+"""
+
+    if partition_wall:
+        # Solid central room-divider wall / pillar (creates real doorway occlusions between room halves!)
+        extra_clutter += f"""
+    <geom name="center_partition" type="box" pos="0.0 0.0 {0.5 * hz:.3f}" size="0.48 0.14 {0.5 * hz:.3f}" rgba="{wall_rgb}" contype="1" conaffinity="1"/>
+    <geom name="partition_art" type="box" pos="0.0 0.148 1.35" size="0.30 0.008 0.30" rgba="0.85 0.25 0.20 1" contype="0" conaffinity="0"/>
 """
 
     xml = f"""<mujoco model="apartment_whoop">
@@ -190,12 +197,28 @@ def build_apartment_xml(gates_true, room=(7.0, 6.0, 2.5), mass=0.030, inertia=(1
 class MuJoCoWhoopWorld:
     """Black-box MuJoCo tinywhoop simulator with hidden real-world aerodynamics & PBR camera."""
 
-    def __init__(self, gates_true, seed=0, room=(7.0, 6.0, 2.5), analog_fx=True, hard_lighting=False):
+    def __init__(self, gates_true, seed=0, room=(7.0, 6.0, 2.5), analog_fx=True, hard_lighting=False,
+                 all_white_gates=False, monochrome=False, brutal_analog=False, partition_wall=False):
         self.rng = np.random.default_rng(seed)
         self.room = room
         self.gates_true = gates_true
         self.analog_fx = analog_fx
         self.hard_lighting = hard_lighting
+        self.all_white_gates = all_white_gates
+        self.monochrome = monochrome
+        self.brutal_analog = brutal_analog
+        self._agc_luma = 128.0
+        # Real 140-deg tinywhoop lens barrel distortion coefficients (only active when brutal_analog=True!)
+        self.k_dist = np.array([-0.26, 0.07, 0.0, 0.0], dtype=np.float64) if brutal_analog else None
+        self._dist_map_x = self._dist_map_y = None
+        if brutal_analog:
+            K = np.array([[FX_NOM, 0.0, 0.5 * W], [0.0, FY_NOM, 0.5 * H], [0.0, 0.0, 1.0]], dtype=np.float64)
+            # Precompute forward-distortion remap LUT: distorted pixel (u,v) -> pinhole source (x,y)!
+            yy, xx = np.mgrid[0:H, 0:W].astype(np.float64)
+            pts = np.stack([xx.ravel(), yy.ravel()], axis=-1).reshape(-1, 1, 2)
+            und = cv2.undistortPoints(pts, K, self.k_dist, P=K).reshape(H, W, 2)
+            self._dist_map_x = und[:, :, 0].astype(np.float32)
+            self._dist_map_y = und[:, :, 1].astype(np.float32)
 
         # Hidden airframe physics (unknown to our EKF & policy!)
         self.mass = 0.030 * float(self.rng.uniform(0.90, 1.10))
@@ -237,7 +260,8 @@ class MuJoCoWhoopWorld:
             gates_true, room=room, mass=self.mass, inertia=self.inertia,
             com_off=self.com_off, cam_pitch_deg=self.cam_pitch_true,
             mount_yaw_deg=self.mount_yaw_true, mount_roll_deg=self.mount_roll_true,
-            hard_lighting=hard_lighting,
+            hard_lighting=hard_lighting, all_white_gates=all_white_gates,
+            partition_wall=partition_wall,
         )
         self.model = mujoco.MjModel.from_xml_string(xml)
         self.data = mujoco.MjData(self.model)
@@ -364,9 +388,63 @@ class MuJoCoWhoopWorld:
         mujoco.mj_step(self.model, self.data)
         return self.data.ncon
 
-    def render_fpv(self, omega):
+    def step_bf_motors_2ms(self, bf_motors_01, twr_cap=2.6, sag=1.0):
+        """Drive MuJoCo's 4 physical rotors directly from REAL Betaflight SITL motor outputs
+        bf_motors_01 = [M1_RR, M2_FR, M3_RL, M4_FL] in [0, 1]. Returns (ncon, f_body_accel)."""
+        dt = 0.002
+        pos, vel_w, q, _ = self.get_state()
+        R = np.zeros(9)
+        mujoco.mju_quat2Mat(R, q)
+        R = R.reshape(3, 3)
+
+        # Map Betaflight Quad-X [RR, FR, RL, FL] -> MuJoCo [FR, RR, RL, FL]
+        u = np.clip([bf_motors_01[1], bf_motors_01[0], bf_motors_01[2], bf_motors_01[3]], 0.0, 1.0)
+        # Motor command [0, 1] -> linear RPM (Betaflight DShot + thrust_linearization=0)
+        # At u=1.0, total thrust = twr_cap * nominal_hover_thrust (matches real 1S 65mm whoop!)
+        t_mmax = 0.25 * twr_cap * (0.036 * 9.81)
+        rpm_max_cap = np.sqrt(t_mmax / 1.38e-10)
+        rpm_tgt = rpm_max_cap * (0.05 + 0.95 * u)
+
+        tau_m = np.where(rpm_tgt >= self.rpms, self.tau_up, self.tau_down)
+        self.rpms += (rpm_tgt - self.rpms) * np.minimum(1.0, dt / tau_m)
+
+        ge = 1.0 + self.ge_gain * max(0.0, 1.0 - pos[2] / 0.35) ** 2
+        T_true = (self.k_thrust * sag * ge) * (self.rpms ** 2)
+        F_prop_b = np.array([0.0, 0.0, T_true.sum()])
+        af_true = self.arm_len * 0.70710678
+        tau_prop_b = np.array([
+            af_true * ((T_true[2] + T_true[3]) - (T_true[0] + T_true[1])),
+            af_true * ((T_true[1] + T_true[2]) - (T_true[0] + T_true[3])),
+            self.k_yaw * (-T_true[0] + T_true[1] - T_true[2] + T_true[3]),
+        ])
+
+        v_body = R.T @ vel_w
+        vm = float(np.linalg.norm(v_body))
+        F_drag_b = np.array([
+            -(self.b_drag_lin + self.cd2_xy * vm) * v_body[0],
+            -(self.b_drag_lin + self.cd2_xy * vm) * v_body[1],
+            -(self.b_drag_lin + self.cd2_z * vm) * v_body[2],
+        ])
+        tau_flap_b = np.array([self.k_flap * v_body[1], -self.k_flap * v_body[0], 0.0])
+
+        a_ou = np.exp(-dt / 0.35)
+        self.gust_f = a_ou * self.gust_f + np.sqrt(1.0 - a_ou * a_ou) * (self.gust_std * self.mass * 9.81) * self.rng.normal(size=3)
+
+        F_world = R @ (F_prop_b + F_drag_b) + self.gust_f
+        tau_world = R @ (tau_prop_b + tau_flap_b)
+        self.data.xfrc_applied[self.whoop_id, 0:3] = F_world
+        self.data.xfrc_applied[self.whoop_id, 3:6] = tau_world
+
+        mujoco.mj_step(self.model, self.data)
+        # Accelerometer specific force in body FLU frame (hover = [0, 0, +9.81], high-G turn = [0, 0, +25]!)
+        f_body = R.T @ (F_world / self.mass)
+        if pos[2] <= 0.055 and f_body[2] < 9.81:
+            f_body = R.T @ np.array([0.0, 0.0, 9.81])  # floor normal reaction when sitting on ground
+        return self.data.ncon, f_body
+
+    def render_fpv(self, omega, data=None):
         """Render 640x480 OpenGL PBR FPV frame + realistic analog 5.8 GHz NTSC post-processing."""
-        self.renderer.update_scene(self.data, camera="fpv")
+        self.renderer.update_scene(self.data if data is None else data, camera="fpv")
         rgb = self.renderer.render()
         img = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
         if not self.analog_fx:
@@ -415,6 +493,20 @@ class MuJoCoWhoopWorld:
             img[y0:y0 + bh] = self.rng.integers(40, 230, (bh, W, 3), dtype=np.uint8)
         if self.rng.random() < 0.04:
             img = self.rng.integers(20, 240, (H, W, 3), dtype=np.uint8)
+
+        # 6. Brutal real-world analog camera effects: 140-deg fisheye barrel distortion + 300ms AGC lag!
+        if self.brutal_analog:
+            # Slow auto-exposure AGC (tau ~ 0.28s): turning toward a sunlit window washes out briefly!
+            cur_luma = float(img.mean())
+            self._agc_luma += 0.06 * (cur_luma - self._agc_luma)
+            agc_gain = float(np.clip(122.0 / max(self._agc_luma, 35.0), 0.65, 1.55))
+            img = np.clip(img.astype(np.float32) * agc_gain, 0, 255).astype(np.uint8)
+            img = cv2.remap(img, self._dist_map_x, self._dist_map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+        # 7. Monochrome / dropped 5.8 GHz colorburst (zero color info!)
+        if self.monochrome:
+            g_img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            img = cv2.cvtColor(g_img, cv2.COLOR_GRAY2BGR)
         return img
 
     def render_spectator(self):

@@ -1,7 +1,8 @@
 import pytest
 
-from crsf import (CRSF_MAX, CRSF_MID, CRSF_MIN, channels_us_to_frame, crc8_dvb_s2,
-                  crsf_to_us, pack_channels, rc_channels_frame, us_to_crsf)
+from crsf import (CRSF_MAX, CRSF_MID, CRSF_MIN, CrsfTelemetryParser, attitude_frame,
+                  channels_us_to_frame, crc8_dvb_s2, crsf_to_us, decode_rc_frame_us,
+                  pack_channels, rc_channels_frame, unpack_channels, us_to_crsf)
 
 
 def test_crc8_dvb_s2_check_value():
@@ -55,3 +56,30 @@ def test_frame_from_us_and_errors():
         pack_channels([992] * 15)
     with pytest.raises(ValueError):
         pack_channels([2048] + [992] * 15)
+
+
+def test_rc_roundtrip_and_attitude_telemetry():
+    us_in = [1500, 1620, 1340, 1210, 1800, 1000] + [1500] * 10
+    f = channels_us_to_frame(us_in, address=0xC8)
+    us_out = decode_rc_frame_us(f)
+    for a, b in zip(us_in, us_out):
+        assert abs(a - b) < 0.7
+
+    parser = CrsfTelemetryParser()
+    # Leading junk bytes + corrupted frame + valid ATTITUDE frame (roll=+0.25, pitch=-0.18, yaw_cw=+0.70)
+    bad = bytearray(attitude_frame(0.1, 0.2, 0.3))
+    bad[-1] ^= 0xFF
+    good = attitude_frame(0.25, -0.18, 0.70)
+    # Feed byte-by-byte to prove streaming resilience!
+    stream = b"\x00\x55\xAA" + bytes(bad) + good
+    events = []
+    for k in range(0, len(stream), 3):
+        events.extend(parser.feed(stream[k : k + 3], now=1.23))
+    assert parser.crc_errors >= 1
+    assert parser.att_count == 1
+    assert len(events) == 1 and events[0][0] == "att"
+    roll, pitch, yaw_flu, t = parser.attitude
+    assert abs(roll - 0.25) < 2e-4
+    assert abs(pitch - (-0.18)) < 2e-4
+    assert abs(yaw_flu - (-0.70)) < 2e-4  # CW+ converted to FLU CCW+!
+    assert t == 1.23

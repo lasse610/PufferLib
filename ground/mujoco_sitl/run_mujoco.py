@@ -27,6 +27,7 @@ sys.path.insert(0, str(GROUND))
 from fpv_sitl.analog_render import GATE_BGR, TAN_HFOV2, TAN_VFOV2  # noqa: E402
 from fpv_sitl.detector import GateCornerDetector  # noqa: E402
 from mujoco_sitl.cnn_detector import CnnGateDetector  # noqa: E402
+from mujoco_sitl.geo_detector import GeoGateDetector  # noqa: E402
 from fpv_sitl.run_sitl import (  # noqa: E402
     _check_gate_cross,
     _gen_track,
@@ -49,14 +50,24 @@ def _px_to_ekf_norm(px_corners):
 
 def run_mujoco_episode(seed, policy, ekf_lib, twr_cap=2.8, duration_s=12.0,
                        takeoff_s=1.5, crsf_hz=25.0, hard_lighting=False,
-                       detector_kind="hsv", onnx_path=None, cnn_thresh=0.26, save_snap=False):
+                       all_white_gates=False, monochrome=False, brutal_analog=False,
+                       partition_wall=False, detector_kind="hsv", onnx_path=None,
+                       cnn_thresh=0.26, save_snap=False):
     rng = np.random.default_rng(seed)
     room = (7.0, 6.0, 2.5)
     gates_true, gates_map = _gen_track(rng, room=room, map_pos_err=0.03, map_ang_err_deg=2.0, gate_roll_err_deg=1.5)
 
-    world = MuJoCoWhoopWorld(gates_true, seed=int(seed + 3000), room=room,
-                             analog_fx=True, hard_lighting=hard_lighting)
-    if detector_kind == "cnn":
+    world = MuJoCoWhoopWorld(
+        gates_true, seed=int(seed + 3000), room=room,
+        analog_fx=True, hard_lighting=hard_lighting,
+        all_white_gates=all_white_gates, monochrome=monochrome,
+        brutal_analog=brutal_analog, partition_wall=partition_wall,
+    )
+    if detector_kind == "geo":
+        # Add realistic +-0.015 checkerboard lens-calibration residual when brutal_analog is on!
+        k_est = (world.k_dist + np.array([rng.normal(0, 0.015), rng.normal(0, 0.008), 0.0, 0.0])) if brutal_analog else None
+        detector = GeoGateDetector(onnx_path, conf_thresh=cnn_thresh, k_dist=k_est, fx=FX_NOM, fy=FY_NOM)
+    elif detector_kind == "cnn":
         detector = CnnGateDetector(onnx_path, conf_thresh=cnn_thresh)
     else:
         detector = GateCornerDetector(k_nom=0.0, min_area_half=90, sat_min=110, val_min=120)
@@ -322,7 +333,11 @@ def main():
     ap.add_argument("--duration", type=float, default=12.0)
     ap.add_argument("--seed0", type=int, default=7000)
     ap.add_argument("--hard-lighting", action="store_true", help="bright sunlit apartment + blown-out white LED cores + colored posters/rugs")
-    ap.add_argument("--detector", choices=["hsv", "cnn"], default="hsv")
+    ap.add_argument("--all-white", action="store_true", help="ALL 6 gates identical pure white LEDs (zero color info!)")
+    ap.add_argument("--monochrome", action="store_true", help="5.8 GHz colorburst dropout (pure B&W analog video!)")
+    ap.add_argument("--brutal-analog", action="store_true", help="140-deg fisheye barrel distortion + 300 ms AGC auto-exposure lag")
+    ap.add_argument("--partition-wall", action="store_true", help="solid interior room-divider wall creating real doorway occlusions")
+    ap.add_argument("--detector", choices=["hsv", "cnn", "geo"], default="hsv")
     ap.add_argument("--onnx", default=str(Path(__file__).resolve().parent / "corner_net.onnx"))
     ap.add_argument("--cnn-thresh", type=float, default=0.26)
     ap.add_argument("--save-frames", default="/private/var/folders/c5/53f9jh794xb4gmr2mb02brsc0000gn/T/opencode/mujoco_fpv_frames.png")
@@ -336,6 +351,8 @@ def main():
     for k in range(args.episodes):
         r = run_mujoco_episode(args.seed0 + k, policy, ekf_lib, twr_cap=args.twr_cap,
                                duration_s=args.duration, hard_lighting=args.hard_lighting,
+                               all_white_gates=args.all_white, monochrome=args.monochrome,
+                               brutal_analog=args.brutal_analog, partition_wall=args.partition_wall,
                                detector_kind=args.detector, onnx_path=args.onnx,
                                cnn_thresh=args.cnn_thresh, save_snap=(best_snaps is None))
         if len(r["snaps_fpv"]) >= 3 and best_snaps is None:

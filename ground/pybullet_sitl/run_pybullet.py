@@ -30,6 +30,7 @@ from fpv_sitl.run_sitl import (  # noqa: E402
     _rpy_to_quat,
 )
 from mujoco_sitl.cnn_detector import CnnGateDetector  # noqa: E402
+from mujoco_sitl.geo_detector import GeoGateDetector  # noqa: E402
 from policy import Policy  # noqa: E402
 from pybullet_sitl.world import FX_NOM, FY_NOM, H, W, PyBulletWhoopWorld  # noqa: E402
 
@@ -54,7 +55,9 @@ def run_pybullet_episode(seed, policy, ekf_lib, twr_cap=2.6, duration_s=12.0,
     world = PyBulletWhoopWorld(gates_true, seed=int(seed + 5000), room=room,
                                analog_fx=True, hard_lighting=hard_lighting)
     try:
-        if detector_kind == "cnn":
+        if detector_kind == "geo":
+            detector = GeoGateDetector(onnx_path, conf_thresh=cnn_thresh)
+        elif detector_kind == "cnn":
             detector = CnnGateDetector(onnx_path, conf_thresh=cnn_thresh)
         else:
             detector = GateCornerDetector(k_nom=0.0, min_area_half=90, sat_min=150, val_min=110)
@@ -300,7 +303,7 @@ def main():
     ap.add_argument("--duration", type=float, default=12.0)
     ap.add_argument("--seed0", type=int, default=8000)
     ap.add_argument("--hard-lighting", action="store_true")
-    ap.add_argument("--detector", choices=["hsv", "cnn"], default="hsv")
+    ap.add_argument("--detector", choices=["hsv", "cnn", "geo"], default="hsv")
     ap.add_argument("--onnx", default=str(GROUND / "mujoco_sitl" / "corner_net.onnx"))
     ap.add_argument("--cnn-thresh", type=float, default=0.25)
     ap.add_argument("--map-err", type=float, default=0.03)
