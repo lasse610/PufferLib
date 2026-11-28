@@ -65,6 +65,10 @@ def _load_ekf_lib():
     so.ekf_api_set_map.argtypes = [p, i, fp, fp, fp]
     so.ekf_api_reset.argtypes = [p, fp, fp, fp, i]
     so.ekf_api_push_crsf.argtypes = [p, f, f, f]
+    so.ekf_api_pos_std.argtypes = [p]
+    so.ekf_api_pos_std.restype = f
+    so.ekf_api_blind_steps.argtypes = [p]
+    so.ekf_api_blind_steps.restype = i
     so.ekf_api_get_obs.argtypes = [p, fp]
     so.ekf_api_step.argtypes = [p, fp, i, i, fp, ip, ip, fp, fp, ip]
     return so

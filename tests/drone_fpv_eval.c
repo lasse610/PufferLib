@@ -154,20 +154,20 @@ int main(int argc, char** argv) {
                 vsum[i] += norm3(d->state.vel);
                 if (env.obs_mode == 2 && d->episode_length > 1) {
                     FpvEkf* e = &env.ekf[i];
-                    float err = norm3(sub3((Vec3){e->x[0], e->x[1], e->x[2]}, d->state.pos));
+                    float err = norm3(sub3(e->pos, d->state.pos));
                     S.err_sum += err; S.err_n += 1.0;
                     {
                         float tr2, tp2, ty2;
                         ekf_quat_to_rpy(d->state.quat, &tr2, &tp2, &ty2);
                         float tilt = acosf(fminf(1.0f, cosf(tr2) * cosf(tp2))) * 57.2958f;
                         float spd = norm3(d->state.vel), om = norm3(d->state.omega) * 57.2958f;
-                        float verr = norm3(sub3((Vec3){e->x[3], e->x[4], e->x[5]}, d->state.vel));
+                        float verr = norm3(sub3(e->vel, d->state.vel));
                         if (emax[i] <= 0.5f && err > 0.5f) {
                             float gd = 1e9f;
                             for (int k = 0; k < fc->num_gates; k++) gd = fminf(gd, norm3(sub3(fs->gates[k].pos, d->state.pos)));
                             S.x_n += 1; S.x_blind += e->blind_steps; S.x_blind15 += e->blind_steps > 15;
                             S.x_speed += spd; S.x_omega += om; S.x_tilt += tilt; S.x_verr += verr;
-                            S.x_gatedist += gd; S.x_len += d->episode_length; S.x_thr += fabsf(e->x[7] - 1.0f);
+                            S.x_gatedist += gd; S.x_len += d->episode_length; S.x_thr += fabsf(e->thrust_scale - 1.0f);
                             S.x_roll += fabsf(tr2) * 57.2958f; S.x_pitch += fabsf(tp2) * 57.2958f;
                             S.x_rollbig += fabsf(tr2) > 1.45f; S.x_pitchbig += fabsf(tp2) > 1.40f;
                         } else if (err < 0.15f) {
@@ -179,40 +179,39 @@ int main(int argc, char** argv) {
                     if (err > emax[i]) emax[i] = err;
                     {
                         int b = tbin(d->episode_length);
-                        float tr, tp, ty;
+                        float tr, tp, ty, er, ep, ey;
                         ekf_quat_to_rpy(d->state.quat, &tr, &tp, &ty);
-                        float da = sqrtf((e->rpy_cur[0] - tr) * (e->rpy_cur[0] - tr) + (e->rpy_cur[1] - tp) * (e->rpy_cur[1] - tp));
+                        ekf_quat_to_rpy(e->quat, &er, &ep, &ey);
+                        float da = sqrtf(ekf_wrap_pi(er - tr) * ekf_wrap_pi(er - tr) + (ep - tp) * (ep - tp));
                         S.err_t[b] += err; S.ang_t[b] += da * 57.2958f; S.err_tn[b] += 1.0;
-                        {   // target gate position: measured map vs refined map (map + EKF offset)
+                        {   // target gate position: measured map
                             int gc = fs->gate_idx[i];
-                            Vec3 tp = fs->gates[gc].pos, mp = fs->gates_map[gc].pos;
-                            Vec3 rp = mp;
-                            if (gc < EKF_MAX_GATES) { rp.x += e->x[EKF_GATE0 + 3 * gc]; rp.y += e->x[EKF_GATE0 + 3 * gc + 1]; rp.z += e->x[EKF_GATE0 + 3 * gc + 2]; }
-                            S.gmap0_t[b] += 100.0 * norm3(sub3(mp, tp));
-                            S.gmap1_t[b] += 100.0 * norm3(sub3(rp, tp));
+                            Vec3 tp_g = fs->gates[gc].pos, mp = fs->gates_map[gc].pos;
+                            S.gmap0_t[b] += 100.0 * norm3(sub3(mp, tp_g));
+                            S.gmap1_t[b] += 100.0 * norm3(sub3(mp, tp_g));
                         }
-                        {   // camera mount: true error (yaw, pitch, roll) vs EKF estimate (states 8, 9, 10)
+                        {   // camera mount: true error (yaw, pitch, roll) vs EKF estimate
                             float tru[3] = {env.fpv_cam_err[3 * i + 0], env.fpv_cam_pitch_rad[i] - env.fpv_cam_pitch * ((float)M_PI / 180.0f),
                                             env.fpv_cam_err[3 * i + 1]};
                             for (int k = 0; k < 3; k++) {
-                                S.mnt_t[b][k] += fabsf(e->x[8 + k] - tru[k]) * 57.2958f;
+                                S.mnt_t[b][k] += fabsf(e->mount[k] - tru[k]) * 57.2958f;
                                 S.mnt0_t[b][k] += fabsf(tru[k]) * 57.2958f;
                             }
                         }
                         if (d->episode_length > 100) { int ag = e->crsf_age < 5 ? e->crsf_age : 5;
                             S.age_err[ag] += da * 57.2958f; S.age_n[ag] += 1;
                             S.age_rate[ag] += sqrtf(d->state.omega.x * d->state.omega.x + d->state.omega.y * d->state.omega.y) * 57.2958f; }
-                        Vec3 dp3 = sub3((Vec3){e->x[0], e->x[1], e->x[2]}, d->state.pos);
+                        Vec3 dp3 = sub3(e->pos, d->state.pos);
                         S.zerr_t[b] += fabsf(dp3.z);
                         S.hxy_t[b] += sqrtf(dp3.x * dp3.x + dp3.y * dp3.y);
-                        S.verr_t[b] += norm3(sub3((Vec3){e->x[3], e->x[4], e->x[5]}, d->state.vel));
-                        S.vz_t[b] += fabsf(e->x[5] - d->state.vel.z);
+                        S.verr_t[b] += norm3(sub3(e->vel, d->state.vel));
+                        S.vz_t[b] += fabsf(e->vel.z - d->state.vel.z);
                         float s_true = (d->params.k_thrust / env.profile.k_thrust) * (env.profile.mass / d->params.mass);
-                        S.thr_t[b] += fabsf(e->x[7] - s_true);
+                        S.thr_t[b] += fabsf(e->thrust_scale - s_true);
                         float ftrue = 0.0f;
                         for (int m = 0; m < 4; m++) ftrue += d->params.k_thrust * d->state.rpms[m] * d->state.rpms[m];
                         ftrue /= d->params.mass;
-                        float fr = e->sh_fnom * e->x[7] / fmaxf(ftrue, 0.1f); // predicted / true (incl. learned scale)
+                        float fr = e->sh_fnom * e->thrust_scale / fmaxf(ftrue, 0.1f);
                         float fr_raw = e->sh_fnom / fmaxf(ftrue, 0.1f);
                         { int fb = (int)((act[i * NUM_ATNS] + 1.0f) * 2.5f); fb = fb < 0 ? 0 : (fb > 4 ? 4 : fb);
                           if (d->episode_length > 100) { S.fr_bin[fb] += fr_raw; S.fr_bin_n[fb] += 1; S.fr_abs += fabsf(fr - 1.0f); S.fr_n += 1; } }
@@ -224,14 +223,14 @@ int main(int argc, char** argv) {
                             S.tk_shrpm[tk] += 0.25f * (e->sh_rpm[0] + e->sh_rpm[1] + e->sh_rpm[2] + e->sh_rpm[3]);
                         }
                         if (tk <= 40) {
-                            S.tk_n[tk] += 1; S.tk_dvz[tk] += e->x[5] - d->state.vel.z; S.tk_vz[tk] += d->state.vel.z;
-                            S.tk_dz[tk] += e->x[2] - d->state.pos.z; S.tk_fused[tk] += e->blind_steps == 0;
+                            S.tk_n[tk] += 1; S.tk_dvz[tk] += e->vel.z - d->state.vel.z; S.tk_vz[tk] += d->state.vel.z;
+                            S.tk_dz[tk] += e->pos.z - d->state.pos.z; S.tk_fused[tk] += e->blind_steps == 0;
                             S.tk_pz[tk] += sqrtf(e->P[2][2]); S.tk_pv[tk] += sqrtf(e->P[5][5]);
-                            S.tk_cmd0[tk] += act[i * NUM_ATNS + 0]; S.tk_thr[tk] += e->x[7]; S.tk_strue[tk] += s_true;
+                            S.tk_cmd0[tk] += act[i * NUM_ATNS + 0]; S.tk_thr[tk] += e->thrust_scale; S.tk_strue[tk] += s_true;
                             S.tk_az[tk] += (d->state.vel.z - pvel[i].z) / ACTION_DT;
                             float rpm = 0; for (int m = 0; m < 4; m++) rpm += d->state.rpms[m]; S.tk_rpm[tk] += rpm / 4.0f;
                         }
-                        S.yaw_t[b] += fabsf(ekf_wrap_pi(ekf_wrap_pi(e->rpy_cur[2] - e->x[6]) - ty)) * 57.2958f;
+                        S.yaw_t[b] += fabsf(ekf_wrap_pi(ey - ty)) * 57.2958f;
                     }
                     eprev[i] = err;
                 }

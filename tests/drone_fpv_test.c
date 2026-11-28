@@ -218,8 +218,8 @@ static void test_ekf_closed_loop(void) {
         if (t >= 30) {
             for (int i = 0; i < 64; i++) {
                 if (env.drones[i].episode_length > 30) {
-                    Vec3 dp = sub3((Vec3){env.ekf[i].x[0], env.ekf[i].x[1], env.ekf[i].x[2]}, env.drones[i].state.pos);
-                    Vec3 dv = sub3((Vec3){env.ekf[i].x[3], env.ekf[i].x[4], env.ekf[i].x[5]}, env.drones[i].state.vel);
+                    Vec3 dp = sub3(env.ekf[i].pos, env.drones[i].state.pos);
+                    Vec3 dv = sub3(env.ekf[i].vel, env.drones[i].state.vel);
                     pe_sum += norm3(dp);
                     ve_sum += norm3(dv);
                     n_samples++;
@@ -237,9 +237,54 @@ static void test_ekf_closed_loop(void) {
     free(obs_buf); free(act_buf); free(rew_buf); free(term_buf);
 }
 
+static void test_esekf_jacobians(void) {
+    Vec3 pos = {0.5f, -0.4f, 1.1f};
+    Quat q = ekf_rpy_to_quat(0.35f, -0.28f, 0.72f);
+    float m[3] = {0.03f, -0.04f, 0.02f};
+    float p_nom = 20.0f * ((float)M_PI / 180.0f);
+    float sp = sinf(p_nom), cp = cosf(p_nom);
+    Vec3 pt = {2.3f, 0.8f, 1.45f};
+
+    float u0, v0, h[2][EKF_DIM];
+    int ok = ekf_cam_model_analytic(pos, q, m, sp, cp, pt, &u0, &v0, h);
+    CHECK(ok == 1, "jacobian test point should project in front");
+
+    const float eps = 1e-4f;
+    float max_err = 0.0f;
+    int idxs[9] = {0, 1, 2, 6, 7, 8, 11, 12, 13};
+    for (int t = 0; t < 9; t++) {
+        int j = idxs[t];
+        float up, vp, um, vm;
+        Vec3 pp = pos, pm = pos;
+        Quat qp = q, qm = q;
+        float mp[3] = {m[0], m[1], m[2]}, mm[3] = {m[0], m[1], m[2]};
+        if (j < 3) {
+            float* a = &pp.x; a[j] += eps;
+            float* b = &pm.x; b[j] -= eps;
+        } else if (j < 9) {
+            float d[3] = {0, 0, 0}; d[j - 6] = eps;
+            qp = ekf_quat_norm(quat_mul(q, ekf_quat_exp(d[0], d[1], d[2])));
+            qm = ekf_quat_norm(quat_mul(q, ekf_quat_exp(-d[0], -d[1], -d[2])));
+        } else {
+            mp[j - 11] += eps; mm[j - 11] -= eps;
+        }
+        ekf_cam_model_analytic(pp, qp, mp, sp, cp, pt, &up, &vp, NULL);
+        ekf_cam_model_analytic(pm, qm, mm, sp, cp, pt, &um, &vm, NULL);
+        float num_u = (up - um) / (2.0f * eps);
+        float num_v = (vp - vm) / (2.0f * eps);
+        float eu = fabsf(num_u - h[0][j]), ev = fabsf(num_v - h[1][j]);
+        if (eu > max_err) max_err = eu;
+        if (ev > max_err) max_err = ev;
+        CHECK(eu < 2e-3f && ev < 2e-3f, "Jacobian mismatch col %d: u(%.5f vs %.5f) v(%.5f vs %.5f)",
+            j, h[0][j], num_u, h[1][j], num_v);
+    }
+    printf("ES-EKF analytic Jacobian max error vs finite-diff (9 cols): %.2e\n", max_err);
+}
+
 int main(void) {
     test_angle_mode();
     test_fpv_projection();
+    test_esekf_jacobians();
     test_fpv_env_smoke();
     test_ekf_closed_loop();
     printf("%s (%d failures)\n", failures == 0 ? "ALL PASSED" : "FAILED", failures);

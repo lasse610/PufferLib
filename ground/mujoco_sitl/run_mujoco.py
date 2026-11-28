@@ -114,8 +114,10 @@ def run_mujoco_episode(seed, policy, ekf_lib, twr_cap=2.8, duration_s=12.0,
     cmd_fc = np.zeros(4, dtype=np.float32)
     cmd_smooth = np.zeros(4, dtype=np.float32)
 
-    takeoff_ticks = int(round(takeoff_s * 100.0))
-    n_ticks = takeoff_ticks + int(round(duration_s * 100.0))
+    min_takeoff_ticks = int(round(takeoff_s * 100.0))
+    max_takeoff_ticks = int(round((takeoff_s + 1.0) * 100.0)) if takeoff_s > 0 else 0
+    race_ticks = int(round(duration_s * 100.0))
+    n_ticks = max_takeoff_ticks + race_ticks
     cam_phase = float(rng.uniform(0.0, 1.0))
     last_cam_fidx = -1
     crsf_div = max(1, int(round(100.0 / crsf_hz)))
@@ -132,13 +134,28 @@ def run_mujoco_episode(seed, policy, ekf_lib, twr_cap=2.8, duration_s=12.0,
     ekf_errs, speeds, det_ms_list = [], [], []
     snaps_fpv, snaps_spec = [], []
     snap_targets = [60, 180, 300]
+    in_race = (takeoff_s <= 0)
+    race_start_tick = 0
+    lock_streak = 0
 
     for tick in range(n_ticks):
         t_s = tick * 0.01
-        if tick == takeoff_ticks and takeoff_ticks > 0:
-            policy.reset()
-        if tick < takeoff_ticks:
-            frac = min(1.0, (tick + 1) / max(0.75 * takeoff_ticks, 1.0))
+        if not in_race:
+            # Real-world EKF-lock takeoff interlock: wait for hover height + converged EKF cov + fresh vision
+            p_std = float(ekf_lib.ekf_api_pos_std(ekf))
+            blind_st = int(ekf_lib.ekf_api_blind_steps(ekf))
+            if tick >= min_takeoff_ticks and p_std < 0.16 and blind_st <= 4:
+                lock_streak += 1
+            else:
+                lock_streak = 0
+            if lock_streak >= 8 or tick >= max_takeoff_ticks:
+                in_race = True
+                race_start_tick = tick
+                policy.reset()
+        if in_race and (tick - race_start_tick) >= race_ticks:
+            break
+        if not in_race:
+            frac = min(1.0, (tick + 1) / max(0.75 * min_takeoff_ticks, 1.0))
             z_ref = 0.12 + frac * (hover_target[2] - 0.12)
             pe = ekf_state[0:3] if tick > 0 else init_p
             ve = ekf_state[3:6] if tick > 0 else init_v
@@ -195,7 +212,7 @@ def run_mujoco_episode(seed, policy, ekf_lib, twr_cap=2.8, duration_s=12.0,
             break
 
         p_true, v_true, q_true, w_true = world.get_state()
-        if tick >= takeoff_ticks:
+        if in_race:
             speeds.append(float(np.linalg.norm(v_true)))
 
         # 60 Hz OpenGL PBR + analog FPV frame capture -> delayed queue
@@ -256,10 +273,10 @@ def run_mujoco_episode(seed, policy, ekf_lib, twr_cap=2.8, duration_s=12.0,
             )
 
         perr = float(np.linalg.norm(ekf_state[0:3] - p_true))
-        if tick >= takeoff_ticks:
+        if in_race:
             ekf_errs.append(perr)
 
-        rtick = tick - takeoff_ticks
+        rtick = (tick - race_start_tick) if in_race else -1
         if save_snap and arrived_frame is not None and snap_targets and rtick >= snap_targets[0]:
             snap_targets.pop(0)
             vis = arrived_frame.copy()
