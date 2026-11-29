@@ -107,6 +107,12 @@ void ekf_api_get_prox6(const EkfHandle* h, float out6[6]) {
         h->room_bounds[4], h->room_bounds[5], out6);
 }
 
+float ekf_api_get_slot_narrow(const EkfHandle* h) {
+    if (h->num_gates <= 0) return 0.0f;
+    int gc = h->ekf.ekf_gate_idx % h->num_gates;
+    return fpv_gate_slot_narrow(&h->gates_map[gc], h->obstacles, h->n_obstacles);
+}
+
 void ekf_api_set_on_ground(EkfHandle* h, int on_ground, float floor_z) {
     h->on_ground = on_ground ? 1 : 0;
     h->floor_z = floor_z;

@@ -59,7 +59,7 @@ class Policy:
     @classmethod
     def load(cls, path, obs_size=None, num_actions=4, hidden=64, layers=2):
         data = np.fromfile(Path(path), dtype="<f4")
-        candidates = [obs_size] if obs_size is not None else [29, 23]
+        candidates = [obs_size] if obs_size is not None else [30, 29, 23]
         chosen = None
         for cand in candidates:
             layout, need = weight_layout(cand, num_actions, hidden, layers)

@@ -397,14 +397,15 @@ def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, tak
         gp = gates_true[low_idx]["pos"]
         extra_table_box = np.array([gp[0], gp[1], gp[2] + 0.35 + 0.22, 0.62, 0.48, 0.04], dtype=np.float32)
     if track == "acrobat":
-        # Two solid visible orange vertical Knife-Edge Slot Pillars flanking G2 (15.6 cm physical gap!)
+        # Two slim solid visible orange vertical Knife-Edge Slot Bars inside G2 (24.4 cm clear gap,
+        # leaving G2's outer 70x70 cm glowing LED corners 100% unoccluded for CornerNet!)
         g2 = gates_true[2]
         n2 = g2["normal"]
         gr = np.array([n2[1], -n2[0], 0.0], dtype=np.float64)
         gr = gr / max(float(np.linalg.norm(gr)), 1e-6)
-        ph = 0.075
+        ph = 0.018
         proj_r = ph * (abs(gr[0]) + abs(gr[1]))
-        off = 0.100 + proj_r  # exact 20.0 cm knife-edge slot between pillar faces!
+        off = 0.122 + proj_r  # exact 24.4 cm knife-edge gap between inner bar faces!
         extra_pillars = np.array([
             [g2["pos"][0] - gr[0] * off, g2["pos"][1] - gr[1] * off, 1.39, ph, ph, 1.39],
             [g2["pos"][0] + gr[0] * off, g2["pos"][1] + gr[1] * off, 1.39, ph, ph, 1.39],
@@ -614,7 +615,13 @@ def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, tak
             act = _pd_hover_cmd(np.array([hover_target[0], hover_target[1], z_ref]), yaw_hover_ref,
                                 max_tilt_deg=12.0, boost=(1.5 if tick < 15 else 0.0))
         elif phase == "ACRO_RACE":
-            p_obs = np.concatenate([obs, prox6]) if policy.obs_size == 29 else obs
+            if policy.obs_size == 30:
+                sn = float(ekf_lib.ekf_api_get_slot_narrow(ekf))
+                p_obs = np.concatenate([obs, prox6, np.array([sn], dtype=np.float32)])
+            elif policy.obs_size == 29:
+                p_obs = np.concatenate([obs, prox6])
+            else:
+                p_obs = obs
             act = np.clip(policy.step(p_obs)[0], -1.0, 1.0).astype(np.float32)
         elif phase == "BRAKE_RETURN":
             act = _pd_hover_cmd(hover_target, yaw_hover_ref, max_tilt_deg=26.0, kp_xy=2.0, kd_xy=2.3)

@@ -1201,3 +1201,34 @@ static inline void fpv_compute_prox6(Vec3 p, const float R[9],
         fpv_prox_accum_pt(p, R, q, out6);
     }
 }
+
+// Compute [0, 1] narrow-slot indicator for `gate` purely from the static room obstacle map:
+// returns ~1.0 when solid pillars pinch BOTH left and right sides of the gate within +-0.22 m,
+// giving the policy 3 m early warning to roll knife-edge BEFORE reaching the slot!
+static inline float fpv_gate_slot_narrow(const Target* gate, const FpvBox* boxes, int n_boxes) {
+    if (n_boxes <= 0 || fabsf(gate->normal.z) > 0.65f) return 0.0f;
+    Vec3 gr = {gate->normal.y, -gate->normal.x, 0.0f};
+    float rn = norm3(gr);
+    if (rn < 1e-4f) return 0.0f;
+    gr = scalmul3(gr, 1.0f / rn);
+    float d_left = 1.0f, d_right = 1.0f;
+    for (int i = 0; i < n_boxes; i++) {
+        const FpvBox* b = &boxes[i];
+        // Box must overlap gate height vertically and sit near the gate plane
+        if (gate->pos.z < b->cz - b->hz || gate->pos.z > b->cz + b->hz) continue;
+        Vec3 q = {
+            fminf(fmaxf(gate->pos.x, b->cx - b->hx), b->cx + b->hx),
+            fminf(fmaxf(gate->pos.y, b->cy - b->hy), b->cy + b->hy),
+            gate->pos.z,
+        };
+        Vec3 d = sub3(q, gate->pos);
+        float along_n = fabsf(dot3(d, gate->normal));
+        if (along_n > 0.30f) continue;
+        float along_r = dot3(d, gr);
+        if (along_r < -0.02f) d_left = fminf(d_left, -along_r);
+        else if (along_r > 0.02f) d_right = fminf(d_right, along_r);
+    }
+    if (d_left > 0.22f || d_right > 0.22f) return 0.0f;
+    float avg_half = 0.5f * (d_left + d_right);
+    return clampf((0.24f - avg_half) / 0.14f, 0.0f, 1.0f);
+}

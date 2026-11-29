@@ -18,8 +18,8 @@
 typedef float obs_t;
 #include "pufferenv.h"
 
-// 5c API surface (pufferl / puffercpu): 23 base state/gate floats + 6 body-frame obstacle proximity floats
-#define OBS_SIZE (DRONE_OBS_SIZE + 6)
+// 5c API surface (pufferl / puffercpu): 23 base state/gate + 6 body-frame SDF proximity + 1 gate slot narrowness
+#define OBS_SIZE (DRONE_OBS_SIZE + 7)
 #define NUM_ATNS 4
 #define ACT_SIZES {1, 1, 1, 1}
 #define MAX_DRONES 256
@@ -925,6 +925,7 @@ static void compute_ekf_observations(DroneEnv* env) {
                 -0.5f * frc->room_x, 0.5f * frc->room_x,
                 -0.5f * frc->room_y, 0.5f * frc->room_y,
                 0.0f, frc->room_z, &obs[23]);
+            obs[29] = fpv_gate_slot_narrow(cur_gate, fsr->obstacles, fsr->n_obstacles);
         } else {
             for (int k = 23; k < OBS_SIZE; k++) obs[k] = 0.0f;
         }

@@ -125,7 +125,7 @@ static inline bool fpv_room_crashed(const FpvRaceConfig* c, const FpvRaceState* 
             Vec3 n = scalmul3(diff, 1.0f / d);
             float cos_a = fabsf(dot3(bz, n));
             float sin_a = sqrtf(fmaxf(0.0f, 1.0f - cos_a * cos_a));
-            float r_eff = 0.094f * sin_a + 0.026f * cos_a;
+            float r_eff = 0.112f * sin_a + 0.028f * cos_a;
             if (d < r_eff) return true;
         }
         return false;
@@ -453,7 +453,7 @@ static void fpv_race_env_reset(DroneEnv* env) {
             fpv_gate_axes(g->normal, &gr, &gu);
             float ph = 0.085f;
             float proj_r = ph * (fabsf(gr.x) + fabsf(gr.y));
-            float slot_half = rndf(0.098f, 0.108f, rng); // 19.6..21.6 cm vertical slot!
+            float slot_half = rndf(0.118f, 0.130f, rng); // 23.6..26.0 cm vertical slot (flat 22.4cm clips; knife-edge 5.6cm has +-9.5cm margin!)
             float off = slot_half + proj_r;
             FpvBox bl = {g->pos.x - gr.x * off, g->pos.y - gr.y * off, 0.5f * c->room_z, ph, ph, 0.5f * c->room_z};
             FpvBox br = {g->pos.x + gr.x * off, g->pos.y + gr.y * off, 0.5f * c->room_z, ph, ph, 0.5f * c->room_z};
@@ -622,10 +622,10 @@ static float fpv_race_reward(DroneEnv* env, Drone* agent, int idx, StepCache* ca
                 };
                 Vec3 diff = sub3(agent->state.pos, cp);
                 float d = norm3(diff);
-                float r_eff = 0.078f;
+                float r_eff = 0.112f;
                 if (d > 1e-5f) {
                     float cos_a = fabsf(dot3(bz, scalmul3(diff, 1.0f / d)));
-                    r_eff = 0.078f * sqrtf(fmaxf(0.0f, 1.0f - cos_a * cos_a)) + 0.024f * cos_a;
+                    r_eff = 0.112f * sqrtf(fmaxf(0.0f, 1.0f - cos_a * cos_a)) + 0.028f * cos_a;
                 }
                 float dc = d - r_eff;
                 if (dc < dmin) dmin = dc;

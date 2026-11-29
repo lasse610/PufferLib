@@ -792,7 +792,13 @@ class SafetyController:
                     a0 = (t_ratio - 1.0) / cap_span if t_ratio >= 1.0 else (t_ratio - 1.0)
                     act = np.array([a0, 0.0, 0.0, 0.0], dtype=np.float32)
                 elif phase == "ACRO_RACE":
-                    p_obs = np.concatenate([obs, prox6]) if self.policy.obs_size == 29 else obs
+                    if self.policy.obs_size == 30:
+                        sn = float(self.ekf_lib.ekf_api_get_slot_narrow(self.ekf))
+                        p_obs = np.concatenate([obs, prox6, np.array([sn], dtype=np.float32)])
+                    elif self.policy.obs_size == 29:
+                        p_obs = np.concatenate([obs, prox6])
+                    else:
+                        p_obs = obs
                     act = np.clip(self.policy.step(p_obs)[0], -1.0, 1.0).astype(np.float32)
                 elif phase == "BRAKE_RETURN":
                     act = _angle_hover_cmd(hover_target, yaw_hover_ref, max_tilt_deg=24.0, kp_xy=1.8, kd_xy=2.2)
