@@ -102,6 +102,16 @@ def build_replica_living_room_track(rng, track="oval", map_pos_err=0.03, map_ang
             np.array([-0.95, 1.75, 0.48]),  # left-front of coffee table
             np.array([ 0.85, 1.60, 0.48]),  # front-right carpet (hairpin back along front lane!)
         ]
+    elif track == "acrobat":
+        # Mega-Demo Phase 2: Knife-Edge Narrow Slot (G2) + Flat Horizontal Split-S Dive Ring (G3) + Floor Pull-Out (G4)!
+        waypoints = [
+            np.array([-2.35, 2.20, 1.48]),  # G0: left lane
+            np.array([-1.25, 3.20, 1.68]),  # G1: climb over sofa/table
+            np.array([ 0.60, 3.15, 1.72]),  # G2: KNIFE-EDGE NARROW SLOT (flanked by 2 solid vertical pillars!)
+            np.array([ 2.55, 2.55, 1.45]),  # G3: FLAT HORIZONTAL SPLIT-S DIVE RING (normal = [0, 0, -1]!)
+            np.array([ 2.35, 1.62, 0.52]),  # G4: floor-standing pull-out gate right after dive!
+            np.array([-0.55, 1.62, 0.52]),  # G5: floor sprint in front of TV
+        ]
     else:  # "oval"
         waypoints = [
             np.array([-2.25, 2.15, 1.45]),
@@ -127,6 +137,11 @@ def build_replica_living_room_track(rng, track="oval", map_pos_err=0.03, map_ang
         t = t / max(np.linalg.norm(t), 1e-6)
         t[2] = np.clip(t[2], -0.15, 0.15)
         gates_true[k]["normal"] = t / np.linalg.norm(t)
+    if track == "acrobat":
+        # 52 deg camera-visible steep Split-S dive ring directly above the floor pull-out gate!
+        nh = gates_true[3]["normal"].copy(); nh[2] = 0.0
+        nh /= max(float(np.linalg.norm(nh)), 1e-6)
+        gates_true[3]["normal"] = np.array([0.62 * nh[0], 0.62 * nh[1], -0.785], dtype=np.float64)
 
     # Corrupted tape-measured gate map (what our EKF receives — ZERO truth!)
     gates_map = []
@@ -153,7 +168,7 @@ class ReplicaApartmentWorld(MuJoCoWhoopWorld):
 
     def __init__(self, gates_true, obj_path, tex_path, seed=0, analog_fx=True,
                  all_white_gates=False, ugly_gates=False, monochrome=False, brutal_analog=True,
-                 extra_table_box=None):
+                 extra_table_box=None, extra_pillars=None):
         self.rng = np.random.default_rng(seed)
         self.room = (6.8, 4.0, 2.8)
         self.gates_true = gates_true
@@ -306,6 +321,14 @@ class ReplicaApartmentWorld(MuJoCoWhoopWorld):
                 + "".join(legs)
             )
 
+        if extra_pillars is not None:
+            for pi, pb in enumerate(extra_pillars):
+                px, py, pz, phx, phy, phz = pb
+                table_xml += (
+                    f'<geom name="furn_slot_pillar_{pi}" type="box" pos="{px:.3f} {py:.3f} {pz:.3f}" '
+                    f'size="{phx:.3f} {phy:.3f} {phz:.3f}" rgba="0.88 0.34 0.12 1.0" contype="1" conaffinity="1"/>'
+                )
+
         xml = f"""<mujoco model="replica_apartment_whoop">
   <option timestep="0.002" integrator="RK4" gravity="0 0 -9.81"/>
   <visual>
@@ -366,17 +389,31 @@ def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, tak
     rng = np.random.default_rng(seed)
     gates_true, gates_map = build_replica_living_room_track(rng, track=track)
     extra_table_box = None
+    extra_pillars = None
     if under_table:
         # Place a solid wooden table directly ABOVE a floor-standing gate away from the takeoff/landing pad!
         cands = [i for i in range(len(gates_true)) if i not in (0, 1)]
         low_idx = min(cands, key=lambda i: gates_true[i]["pos"][2])
         gp = gates_true[low_idx]["pos"]
         extra_table_box = np.array([gp[0], gp[1], gp[2] + 0.35 + 0.22, 0.62, 0.48, 0.04], dtype=np.float32)
+    if track == "acrobat":
+        # Two solid visible orange vertical Knife-Edge Slot Pillars flanking G2 (15.6 cm physical gap!)
+        g2 = gates_true[2]
+        n2 = g2["normal"]
+        gr = np.array([n2[1], -n2[0], 0.0], dtype=np.float64)
+        gr = gr / max(float(np.linalg.norm(gr)), 1e-6)
+        ph = 0.075
+        proj_r = ph * (abs(gr[0]) + abs(gr[1]))
+        off = 0.100 + proj_r  # exact 20.0 cm knife-edge slot between pillar faces!
+        extra_pillars = np.array([
+            [g2["pos"][0] - gr[0] * off, g2["pos"][1] - gr[1] * off, 1.39, ph, ph, 1.39],
+            [g2["pos"][0] + gr[0] * off, g2["pos"][1] + gr[1] * off, 1.39, ph, ph, 1.39],
+        ], dtype=np.float32)
     world = ReplicaApartmentWorld(
         gates_true, REPLICA_DIR / "apartment_1.obj", REPLICA_DIR / "apartment_1.png",
         seed=int(seed + 4000), analog_fx=True, all_white_gates=all_white,
         ugly_gates=ugly_gates, monochrome=monochrome, brutal_analog=brutal_analog,
-        extra_table_box=extra_table_box,
+        extra_table_box=extra_table_box, extra_pillars=extra_pillars,
     )
     # Realistic 1S LiHV battery voltage sag scaled to episode length (~13% sag over 30s!)
     world.sag_end = world.sag_start - float(rng.uniform(0.08, 0.16)) * min(duration_s / 30.0, 1.5)
@@ -437,6 +474,8 @@ def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, tak
     furn_map = REPLICA_FURNITURE_BOXES.copy()
     if extra_table_box is not None:
         furn_map = np.vstack([furn_map, extra_table_box.reshape(1, 6)])
+    if extra_pillars is not None:
+        furn_map = np.vstack([furn_map, extra_pillars])
     furn_map[:, :3] += rng.normal(0.0, 0.03, (len(furn_map), 3)).astype(np.float32)
     furn_flat = np.ascontiguousarray(furn_map.ravel(), dtype=np.float32)
     ekf_lib.ekf_api_set_obstacles(ekf, len(furn_map), furn_flat.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
@@ -758,7 +797,7 @@ def main():
     ap.add_argument("--episodes", type=int, default=5)
     ap.add_argument("--duration", type=float, default=12.0)
     ap.add_argument("--seed0", type=int, default=9000)
-    ap.add_argument("--track", choices=["oval", "floor_oval", "figure8", "hairpin", "all_floor_5g"], default="oval")
+    ap.add_argument("--track", choices=["oval", "floor_oval", "figure8", "hairpin", "all_floor_5g", "acrobat"], default="oval")
     ap.add_argument("--under-table", action="store_true", help="Place a solid wooden dining table directly over the lowest floor-standing gate!")
     ap.add_argument("--land-after-gates", type=int, default=0, help="Autonomously brake, return to pad, and land cleanly after N gates")
     ap.add_argument("--hand-toss", action="store_true", help="Launch upside-down & tumbling in mid-air (146-180 deg inverted!)")

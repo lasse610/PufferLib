@@ -18,6 +18,7 @@ typedef struct {
     float vel_cap;          // >0 = smooth quadratic penalty above this speed (m/s)
     int track_diverse;      // 0 = ovals only, 1 = ovals + figure-8 + L-hairpins + chicanes + floor-standing W-slalom
     int obstacles;          // 0 = open room, 1 = random static 3D sofas, pillars, and overhanging tabletops!
+    int acrobat;            // 1 = add Split-S flat horizontal dive rings + narrow knife-edge vertical slots!
     float toss_prob;        // probability of mid-air upside-down tumbling hand-toss spawn!
     float alpha_dist;
     float crash_penalty;
@@ -29,6 +30,7 @@ typedef struct {
     Target* gates_map;  // measured gate map the ground station believes (EKF + policy obs)
     FpvBox obstacles[FPV_MAX_OBSTACLES]; // static 3D room furniture/obstacles (sofas, tables, pillars)
     int n_obstacles;
+    int slot_gate_idx;  // >=0 if this gate is flanked by narrow knife-edge slot pillars
     int track_id;       // increments whenever a new track is generated
     int* gate_idx;
     int* gates_passed;
@@ -99,11 +101,35 @@ static inline float fpv_box_dist(Vec3 p, const FpvBox* b) {
     return sqrtf(dx * dx + dy * dy + dz * dz);
 }
 
-static inline bool fpv_room_crashed(const FpvRaceConfig* c, const FpvRaceState* s, Vec3 p) {
+static inline bool fpv_room_crashed(const FpvRaceConfig* c, const FpvRaceState* s, Vec3 p, Quat q) {
     float r = FPV_DRONE_RADIUS;
     if (p.z < r || p.z > c->room_z - r ||
         fabsf(p.x) > 0.5f * c->room_x - r || fabsf(p.y) > 0.5f * c->room_y - r)
         return true;
+    if (c->acrobat && s->n_obstacles > 0) {
+        // Exact oriented flat-cylinder collision (r_disc=0.078m, h_z=0.024m):
+        // flat drone (15.6cm wide) CANNOT fit a 15.2cm knife-edge slot; rolled 80-90 deg (4.8cm thin) slices right through!
+        float R[9];
+        ekf_quat_to_R(q, R);
+        Vec3 bz = {R[2], R[5], R[8]};
+        for (int i = 0; i < s->n_obstacles; i++) {
+            const FpvBox* b = &s->obstacles[i];
+            Vec3 cp = {
+                clampf(p.x, b->cx - b->hx, b->cx + b->hx),
+                clampf(p.y, b->cy - b->hy, b->cy + b->hy),
+                clampf(p.z, b->cz - b->hz, b->cz + b->hz),
+            };
+            Vec3 diff = sub3(p, cp);
+            float d = norm3(diff);
+            if (d < 1e-5f) return true;
+            Vec3 n = scalmul3(diff, 1.0f / d);
+            float cos_a = fabsf(dot3(bz, n));
+            float sin_a = sqrtf(fmaxf(0.0f, 1.0f - cos_a * cos_a));
+            float r_eff = 0.094f * sin_a + 0.026f * cos_a;
+            if (d < r_eff) return true;
+        }
+        return false;
+    }
     for (int i = 0; i < s->n_obstacles; i++) {
         if (fpv_box_dist(p, &s->obstacles[i]) < r) return true;
     }
@@ -257,6 +283,23 @@ static void fpv_race_env_reset(DroneEnv* env) {
         s->gates[i].normal = scalmul3(tang, 1.0f / len);
     }
 
+    // Acrobat mode: 35% of tracks feature a STEEP 50-55 deg Split-S DIVE RING (camera-visible on approach!)
+    // high above a low floor pull-out gate — forcing a dramatic nose-down Split-S plunge!
+    int split_s_gate = -1;
+    if (c->acrobat && n >= 5 && rndf(0.0f, 1.0f, rng) < 0.35f) {
+        split_s_gate = (int)(rand_r(rng) % (unsigned int)n);
+        int g_prev = (split_s_gate - 1 + n) % n;
+        int g_next = (split_s_gate + 1) % n;
+        s->gates[g_prev].pos.z = rndf(1.55f, fminf(1.85f, c->room_z - c->gate_radius - 0.25f), rng);
+        s->gates[split_s_gate].pos.z = rndf(1.30f, 1.55f, rng);
+        Vec3 nh = s->gates[split_s_gate].normal;
+        nh.z = 0.0f;
+        float nhl = fmaxf(norm3(nh), 1e-4f);
+        // 52 deg downward dive normal: 100% visible in +20 deg FPV cam on approach, forces steep plunge!
+        s->gates[split_s_gate].normal = (Vec3){0.62f * nh.x / nhl, 0.62f * nh.y / nhl, -0.785f};
+        s->gates[g_next].pos.z = rndf(z_lo, z_lo + 0.14f, rng);
+    }
+
     // Measured gate map: what we would get by measuring the gates in the apartment
     // (tape measure / photogrammetry): per-gate position and orientation errors.
     // Physical gates are not perfectly level; the measured map assumes they are.
@@ -396,6 +439,38 @@ static void fpv_race_env_reset(DroneEnv* env) {
             }
         }
     }
+
+    // Acrobat mode: 45% of tracks flank one upright gate with TWO solid KNIFE-EDGE SLOT PILLARS
+    // leaving a 19.6..21.6 cm vertical gap (+-9.8..10.8cm) — tight enough that flat (18.8cm) clips almost
+    // every time while rolling 70-90 deg knife-edge (5.2cm thin!) gives 7cm clearance on each side!
+    s->slot_gate_idx = -1;
+    if (c->acrobat && s->n_obstacles + 2 <= FPV_MAX_OBSTACLES && rndf(0.0f, 1.0f, rng) < 0.45f) {
+        for (int tries = 0; tries < 8; tries++) {
+            int gi = (int)(rand_r(rng) % (unsigned int)n);
+            if (gi == split_s_gate) continue;
+            const Target* g = &s->gates[gi];
+            Vec3 gr, gu;
+            fpv_gate_axes(g->normal, &gr, &gu);
+            float ph = 0.085f;
+            float proj_r = ph * (fabsf(gr.x) + fabsf(gr.y));
+            float slot_half = rndf(0.098f, 0.108f, rng); // 19.6..21.6 cm vertical slot!
+            float off = slot_half + proj_r;
+            FpvBox bl = {g->pos.x - gr.x * off, g->pos.y - gr.y * off, 0.5f * c->room_z, ph, ph, 0.5f * c->room_z};
+            FpvBox br = {g->pos.x + gr.x * off, g->pos.y + gr.y * off, 0.5f * c->room_z, ph, ph, 0.5f * c->room_z};
+            int ok = 1;
+            for (int oj = 0; oj < n && ok; oj++) {
+                if (oj == gi) continue;
+                if (fpv_box_dist(s->gates[oj].pos, &bl) < c->gate_radius + 0.30f ||
+                    fpv_box_dist(s->gates[oj].pos, &br) < c->gate_radius + 0.30f) ok = 0;
+            }
+            if (ok) {
+                s->obstacles[s->n_obstacles++] = bl;
+                s->obstacles[s->n_obstacles++] = br;
+                s->slot_gate_idx = gi;
+                break;
+            }
+        }
+    }
 }
 
 static inline Quat fpv_spawn_quat(float yaw, unsigned int* rng) {
@@ -521,7 +596,7 @@ static float fpv_race_reward(DroneEnv* env, Drone* agent, int idx, StepCache* ca
 
     s->vel_sum[idx] += cache->vel;
 
-    if (fpv_room_crashed(c, s, agent->state.pos)) {
+    if (fpv_room_crashed(c, s, agent->state.pos, agent->state.quat)) {
         s->crashed[idx] = 1;
         return -c->crash_penalty;
     }
@@ -531,27 +606,65 @@ static float fpv_race_reward(DroneEnv* env, Drone* agent, int idx, StepCache* ca
         float over = cache->vel - c->vel_cap;
         reward -= 0.025f * over * over;
     }
-    // Smooth dense clearance gradient pushing the drone >= 28 cm clear of static furniture/tabletops!
+    // Smooth dense clearance gradient (uses true oriented clearance when acrobat=1 so knife-edge slicing is rewarded!)
     if (s->n_obstacles > 0) {
         float dmin = 1e9f;
-        for (int i = 0; i < s->n_obstacles; i++) {
-            float d = fpv_box_dist(agent->state.pos, &s->obstacles[i]);
-            if (d < dmin) dmin = d;
-        }
-        if (dmin < 0.24f) {
-            float pen = (0.24f - dmin) / 0.24f;
-            reward -= 0.025f * pen * pen;
+        if (c->acrobat) {
+            float R[9];
+            ekf_quat_to_R(agent->state.quat, R);
+            Vec3 bz = {R[2], R[5], R[8]};
+            for (int i = 0; i < s->n_obstacles; i++) {
+                const FpvBox* b = &s->obstacles[i];
+                Vec3 cp = {
+                    clampf(agent->state.pos.x, b->cx - b->hx, b->cx + b->hx),
+                    clampf(agent->state.pos.y, b->cy - b->hy, b->cy + b->hy),
+                    clampf(agent->state.pos.z, b->cz - b->hz, b->cz + b->hz),
+                };
+                Vec3 diff = sub3(agent->state.pos, cp);
+                float d = norm3(diff);
+                float r_eff = 0.078f;
+                if (d > 1e-5f) {
+                    float cos_a = fabsf(dot3(bz, scalmul3(diff, 1.0f / d)));
+                    r_eff = 0.078f * sqrtf(fmaxf(0.0f, 1.0f - cos_a * cos_a)) + 0.024f * cos_a;
+                }
+                float dc = d - r_eff;
+                if (dc < dmin) dmin = dc;
+            }
+            if (dmin < 0.14f) {
+                float pen = fmaxf(0.0f, 0.14f - dmin) / 0.14f;
+                reward -= 0.015f * pen * pen;
+            }
+        } else {
+            for (int i = 0; i < s->n_obstacles; i++) {
+                float d = fpv_box_dist(agent->state.pos, &s->obstacles[i]);
+                if (d < dmin) dmin = d;
+            }
+            if (dmin < 0.24f) {
+                float pen = (0.24f - dmin) / 0.24f;
+                reward -= 0.025f * pen * pen;
+            }
         }
     }
+    int cur_gi = s->gate_idx[idx];
     float off_frac = 0.0f;
-    int res = fpv_check_gate(agent->state.pos, agent->prev_pos, &s->gates[s->gate_idx[idx]],
+    int res = fpv_check_gate(agent->state.pos, agent->prev_pos, &s->gates[cur_gi],
         c->drone_radius, &off_frac);
     if (res == 1) {
         s->gates_passed[idx]++;
-        s->gate_idx[idx] = (s->gate_idx[idx] + 1) % c->num_gates;
+        s->gate_idx[idx] = (cur_gi + 1) % c->num_gates;
         *agent->target = s->gates[s->gate_idx[idx]];
         float mult = 1.0f - c->center_weight * off_frac * off_frac;
         reward += c->gate_reward * mult;
+        // Knife-edge discovery bonus when slicing rolled through a pinched vertical slot!
+        if (c->acrobat && cur_gi == s->slot_gate_idx) {
+            float R[9];
+            ekf_quat_to_R(agent->state.quat, R);
+            Vec3 bz = {R[2], R[5], R[8]};
+            Vec3 gr, gu;
+            fpv_gate_axes(s->gates[cur_gi].normal, &gr, &gu);
+            float knife = fabsf(dot3(bz, gr)); // 0 = flat, 1 = pure 90 deg knife-edge!
+            reward += 2.0f * knife;
+        }
     } else if (res == -1) {
         s->crashed[idx] = 1;
         return -c->crash_penalty;
