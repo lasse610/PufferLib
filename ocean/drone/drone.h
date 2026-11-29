@@ -18,8 +18,8 @@
 typedef float obs_t;
 #include "pufferenv.h"
 
-// 5c API surface (pufferl / puffercpu): 23 base state/gate + 6 body-frame SDF proximity + 1 gate slot narrowness
-#define OBS_SIZE (DRONE_OBS_SIZE + 7)
+// 5c API surface (pufferl / puffercpu): 23 base + 6 SDF prox6 + 1 slot_narrow + 3 dynamic gate vel_body = 33
+#define OBS_SIZE (DRONE_OBS_SIZE + 10)
 #define NUM_ATNS 4
 #define ACT_SIZES {1, 1, 1, 1}
 #define MAX_DRONES 256
@@ -186,6 +186,7 @@ struct Env {
     int fpv_track_diverse;
     int fpv_obstacles;
     int fpv_acrobat;
+    int fpv_moving_hoop;
     float fpv_toss_prob;
     int fpv_num_gates;
     float fpv_gate_reward;
@@ -397,8 +398,12 @@ void reset_agent(DroneEnv* env, int idx) {
             FpvEkf* ek = &env->ekf[idx];
             ekf_reset(ek, &agent->state, &env->rng);
             if (env->task == TASK_FPV_RACE) {
-                ek->ekf_gate_idx = ((const FpvRaceState*)env->task_state)->gate_idx[idx];
+                const FpvRaceState* fsr = (const FpvRaceState*)env->task_state;
+                ek->ekf_gate_idx = fsr->gate_idx[idx];
                 ek->ekf_approached = 0;
+                if (fsr->dyn_gate_idx >= 0) {
+                    ekf_init_dyn_gate(ek, fsr->dyn_gate_idx, fsr->dyn_home);
+                }
             }
         }
     }
@@ -825,10 +830,11 @@ static void compute_ekf_observations(DroneEnv* env) {
             if (env->fpv_ekf_gate_switch && gates_map != NULL && ng > 0) {
                 int gi = e->ekf_gate_idx;
                 const Target* gg = &gates_map[gi < ng ? gi : 0];
+                Vec3 gpos = (gi == e->dyn_gate_idx) ? e->dyn_pos : gg->pos;
                 Vec3 p_now = e->pos;
-                float pd = dot3(sub3(e->ekf_prev_pos, gg->pos), gg->normal);
-                float nd = dot3(sub3(p_now, gg->pos), gg->normal);
-                float dist = norm3(sub3(p_now, gg->pos));
+                float pd = dot3(sub3(e->ekf_prev_pos, gpos), gg->normal);
+                float nd = dot3(sub3(p_now, gpos), gg->normal);
+                float dist = norm3(sub3(p_now, gpos));
                 if (pd < 0.0f && dist < 1.3f) e->ekf_approached = 1;
                 if ((pd < 0.0f && nd >= 0.0f && dist < gg->radius + 0.45f) ||
                         (e->ekf_approached && nd > 0.20f && dist < 1.2f)) {
@@ -864,18 +870,24 @@ static void compute_ekf_observations(DroneEnv* env) {
 
         const Target* cur_gate = d->target;
         const Target* next_gate = d->target;
+        int gc = -1, gn = -1;
         if (env->task == TASK_FPV_RACE) {
             const FpvRaceState* fsr = (const FpvRaceState*)env->task_state;
             int ng = ((const FpvRaceConfig*)env->task_config)->num_gates;
-            int gc = env->fpv_ekf_gate_switch ? e->ekf_gate_idx : fsr->gate_idx[i];
-            int gn = (gc + 1) % ng;
+            gc = env->fpv_ekf_gate_switch ? e->ekf_gate_idx : fsr->gate_idx[i];
+            gn = (gc + 1) % ng;
             cur_gate = &fsr->gates_map[gc];
             next_gate = &fsr->gates_map[gn];
         }
 
-        float dcx = cur_gate->pos.x - px;
-        float dcy = cur_gate->pos.y - py;
-        float dcz = cur_gate->pos.z - pz;
+        // Use live vision-tracked dyn_pos & dyn_vel when targeting the moving hoop (ZERO ground truth!)
+        Vec3 cur_pos = (gc >= 0 && gc == e->dyn_gate_idx) ? e->dyn_pos : cur_gate->pos;
+        Vec3 nxt_pos = (gn >= 0 && gn == e->dyn_gate_idx) ? e->dyn_pos : next_gate->pos;
+        Vec3 cur_gvel = (gc >= 0 && gc == e->dyn_gate_idx) ? e->dyn_vel : (Vec3){0.0f, 0.0f, 0.0f};
+
+        float dcx = cur_pos.x - px;
+        float dcy = cur_pos.y - py;
+        float dcz = cur_pos.z - pz;
         float tcb_x = R[0] * dcx + R[3] * dcy + R[6] * dcz;
         float tcb_y = R[1] * dcx + R[4] * dcy + R[7] * dcz;
         float tcb_z = R[2] * dcx + R[5] * dcy + R[8] * dcz;
@@ -885,12 +897,16 @@ static void compute_ekf_observations(DroneEnv* env) {
         float nb_y = R[1] * nx + R[4] * ny + R[7] * nz;
         float nb_z = R[2] * nx + R[5] * ny + R[8] * nz;
 
-        float dnx = next_gate->pos.x - px;
-        float dny = next_gate->pos.y - py;
-        float dnz = next_gate->pos.z - pz;
+        float dnx = nxt_pos.x - px;
+        float dny = nxt_pos.y - py;
+        float dnz = nxt_pos.z - pz;
         float tnb_x = R[0] * dnx + R[3] * dny + R[6] * dnz;
         float tnb_y = R[1] * dnx + R[4] * dny + R[7] * dnz;
         float tnb_z = R[2] * dnx + R[5] * dny + R[8] * dnz;
+
+        float gvb_x = R[0] * cur_gvel.x + R[3] * cur_gvel.y + R[6] * cur_gvel.z;
+        float gvb_y = R[1] * cur_gvel.x + R[4] * cur_gvel.y + R[7] * cur_gvel.z;
+        float gvb_z = R[2] * cur_gvel.x + R[5] * cur_gvel.y + R[8] * cur_gvel.z;
 
         float* obs = env->agents[i].observations;
         float vdenom = env->profile.max_vel * 1.7320508f;
@@ -926,6 +942,9 @@ static void compute_ekf_observations(DroneEnv* env) {
                 -0.5f * frc->room_y, 0.5f * frc->room_y,
                 0.0f, frc->room_z, &obs[23]);
             obs[29] = fpv_gate_slot_narrow(cur_gate, fsr->obstacles, fsr->n_obstacles);
+            obs[30] = clampf(gvb_x * 0.5f, -2.0f, 2.0f);
+            obs[31] = clampf(gvb_y * 0.5f, -2.0f, 2.0f);
+            obs[32] = clampf(gvb_z * 0.5f, -2.0f, 2.0f);
         } else {
             for (int k = 23; k < OBS_SIZE; k++) obs[k] = 0.0f;
         }
@@ -1028,6 +1047,15 @@ void puf_reset(DroneEnv* env) {
 
 // One ACTION_DT (100 Hz) of physics + rewards. Training calls this once.
 static void drone_tick(DroneEnv* env) {
+    fpv_race_step_moving_hoop(env, ACTION_DT);
+    if (env->task == TASK_FPV_RACE) {
+        const FpvRaceState* fsr = (const FpvRaceState*)env->task_state;
+        if (fsr->dyn_gate_idx >= 0) {
+            for (int i = 0; i < env->num_agents; i++)
+                if (fsr->gate_idx[i] == fsr->dyn_gate_idx)
+                    *env->drones[i].target = fsr->gates[fsr->dyn_gate_idx];
+        }
+    }
     for (int i = 0; i < env->num_agents; i++)
         env->drones[i].prev_pos = env->drones[i].state.pos;
 
@@ -1191,6 +1219,7 @@ static void drone_fill_task_config(DroneEnv* env) {
         cfg->track_diverse = env->fpv_track_diverse;
         cfg->obstacles = env->fpv_obstacles;
         cfg->acrobat = env->fpv_acrobat;
+        cfg->moving_hoop = env->fpv_moving_hoop;
         cfg->toss_prob = env->fpv_toss_prob;
         cfg->num_gates = env->fpv_num_gates;
         cfg->gate_reward = env->fpv_gate_reward;
@@ -1358,6 +1387,7 @@ void puf_init(Env* env, Dict* kwargs) {
     env->fpv_track_diverse = (int)drone_kw(kwargs, "fpv_track_diverse", 0.0f);
     env->fpv_obstacles = (int)drone_kw(kwargs, "fpv_obstacles", 0.0f);
     env->fpv_acrobat = (int)drone_kw(kwargs, "fpv_acrobat", 0.0f);
+    env->fpv_moving_hoop = (int)drone_kw(kwargs, "fpv_moving_hoop", 0.0f);
     env->fpv_toss_prob = drone_kw(kwargs, "fpv_toss_prob", 0.0f);
     env->fpv_num_gates = (int)drone_kw(kwargs, "fpv_num_gates", 6.0f);
     env->fpv_gate_reward = drone_kw(kwargs, "fpv_gate_reward", 4.0f);

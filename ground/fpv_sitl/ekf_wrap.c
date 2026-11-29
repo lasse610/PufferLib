@@ -27,6 +27,7 @@ typedef struct {
     int on_ground;
     float floor_z;
     float mount_init[3];
+    int dyn_gate_init;
     float cam_pitch_nom_rad;
     float angle_lim_rad;
     float angle_kp;
@@ -47,7 +48,7 @@ EkfHandle* ekf_api_new(int profile_id, int action_mode, float ctbr_max_thrust, f
         float cam_pitch_deg, int obs_lag_nom, int act_lag_min, int act_lag_max,
         float cmd_lag_max, int crsf_delay) {
     EkfHandle* h = (EkfHandle*)calloc(1, sizeof(EkfHandle));
-    h->prof = DRONE_PROFILES[profile_id < NUM_DRONE_PROFILES ? profile_id : 1];
+    h->prof = DRONE_PROFILES[(profile_id >= 0 && profile_id < NUM_DRONE_PROFILES) ? profile_id : 1];
     h->action_mode = action_mode;
     float kp = (profile_id == 2) ? 65.0f : ((profile_id >= 1) ? 60.0f : 16.0f);
     h->ccfg = (CtbrConfig){
@@ -63,6 +64,7 @@ EkfHandle* ekf_api_new(int profile_id, int action_mode, float ctbr_max_thrust, f
     h->act_lag_max = act_lag_max;
     h->cmd_lag_max = cmd_lag_max;
     h->crsf_delay = crsf_delay;
+    h->dyn_gate_init = -1;
     return h;
 }
 
@@ -113,6 +115,41 @@ float ekf_api_get_slot_narrow(const EkfHandle* h) {
     return fpv_gate_slot_narrow(&h->gates_map[gc], h->obstacles, h->n_obstacles);
 }
 
+void ekf_api_set_obs_lag(EkfHandle* h, int obs_lag_nom) {
+    if (obs_lag_nom < 0) obs_lag_nom = 0;
+    if (obs_lag_nom >= DRONE_HIST) obs_lag_nom = DRONE_HIST - 1;
+    h->obs_lag_nom = obs_lag_nom;
+}
+
+void ekf_api_set_dyn_gate(EkfHandle* h, int dyn_idx) {
+    h->dyn_gate_init = dyn_idx;
+    if (dyn_idx >= 0 && dyn_idx < h->num_gates) {
+        ekf_init_dyn_gate(&h->ekf, dyn_idx, h->gates_map[dyn_idx].pos);
+    } else {
+        h->ekf.dyn_gate_idx = -1;
+    }
+}
+
+void ekf_api_get_dyn_pos(const EkfHandle* h, float out3[3]) {
+    out3[0] = h->ekf.dyn_pos.x;
+    out3[1] = h->ekf.dyn_pos.y;
+    out3[2] = h->ekf.dyn_pos.z;
+}
+
+void ekf_api_get_dyn_vel_body(const EkfHandle* h, float out3[3]) {
+    const FpvEkf* e = &h->ekf;
+    if (h->num_gates <= 0 || e->dyn_gate_idx < 0 || (e->ekf_gate_idx % h->num_gates) != e->dyn_gate_idx) {
+        out3[0] = out3[1] = out3[2] = 0.0f;
+        return;
+    }
+    float R[9];
+    ekf_quat_to_R(e->quat, R);
+    float vx = e->dyn_vel.x, vy = e->dyn_vel.y, vz = e->dyn_vel.z;
+    out3[0] = clampf((R[0] * vx + R[3] * vy + R[6] * vz) * 0.5f, -2.0f, 2.0f);
+    out3[1] = clampf((R[1] * vx + R[4] * vy + R[7] * vz) * 0.5f, -2.0f, 2.0f);
+    out3[2] = clampf((R[2] * vx + R[5] * vy + R[8] * vz) * 0.5f, -2.0f, 2.0f);
+}
+
 void ekf_api_set_on_ground(EkfHandle* h, int on_ground, float floor_z) {
     h->on_ground = on_ground ? 1 : 0;
     h->floor_z = floor_z;
@@ -159,10 +196,13 @@ void ekf_api_reset(EkfHandle* h, const float init_pos[3], const float init_vel[3
     Vec3 v0 = {init_vel[0], init_vel[1], init_vel[2]};
     Quat q0 = ekf_rpy_to_quat(init_rpy[0], init_rpy[1], init_rpy[2]);
     ekf_reset_init(&h->ekf, p0, v0, q0, 0.0f);
-    // Preserve calibrated camera mount across reset (R2-C5)!
+    // Preserve calibrated camera mount & dynamic moving-hoop index across reset!
     for (int c = 0; c < 3; c++) h->ekf.mount[c] = h->mount_init[c];
     for (int k = 0; k < DRONE_HIST; k++)
         for (int c = 0; c < 3; c++) h->ekf.mount_hist[k][c] = h->mount_init[c];
+    if (h->dyn_gate_init >= 0 && h->dyn_gate_init < h->num_gates) {
+        ekf_init_dyn_gate(&h->ekf, h->dyn_gate_init, h->gates_map[h->dyn_gate_init].pos);
+    }
     h->ekf.ekf_gate_idx = start_gate_idx;
     h->ekf.ekf_approached = 0;
     for (int k = 0; k < DRONE_HIST; k++) {
@@ -213,8 +253,10 @@ static void ekf_api_build_obs(const EkfHandle* h, float obs[23]) {
     int gn = (gc + 1) % h->num_gates;
     const Target* cur = &h->gates_map[gc];
     const Target* nxt = &h->gates_map[gn];
+    Vec3 cur_p = (gc == e->dyn_gate_idx) ? e->dyn_pos : cur->pos;
+    Vec3 nxt_p = (gn == e->dyn_gate_idx) ? e->dyn_pos : nxt->pos;
 
-    float dcx = cur->pos.x - e->pos.x, dcy = cur->pos.y - e->pos.y, dcz = cur->pos.z - e->pos.z;
+    float dcx = cur_p.x - e->pos.x, dcy = cur_p.y - e->pos.y, dcz = cur_p.z - e->pos.z;
     float tcb_x = R[0] * dcx + R[3] * dcy + R[6] * dcz;
     float tcb_y = R[1] * dcx + R[4] * dcy + R[7] * dcz;
     float tcb_z = R[2] * dcx + R[5] * dcy + R[8] * dcz;
@@ -224,7 +266,7 @@ static void ekf_api_build_obs(const EkfHandle* h, float obs[23]) {
     float nb_y = R[1] * nx + R[4] * ny + R[7] * nz;
     float nb_z = R[2] * nx + R[5] * ny + R[8] * nz;
 
-    float dnx = nxt->pos.x - e->pos.x, dny = nxt->pos.y - e->pos.y, dnz = nxt->pos.z - e->pos.z;
+    float dnx = nxt_p.x - e->pos.x, dny = nxt_p.y - e->pos.y, dnz = nxt_p.z - e->pos.z;
     float tnb_x = R[0] * dnx + R[3] * dny + R[6] * dnz;
     float tnb_y = R[1] * dnx + R[4] * dny + R[7] * dnz;
     float tnb_z = R[2] * dnx + R[5] * dny + R[8] * dnz;
@@ -317,12 +359,14 @@ void ekf_api_step(EkfHandle* h, const float cmd_sent[4], int has_cam, int nquads
         int gn = (gi + 1) % h->num_gates;
         const Target* gg = &h->gates_map[gi];
         const Target* gnext = &h->gates_map[gn];
+        Vec3 gg_p = (gi == e->dyn_gate_idx) ? e->dyn_pos : gg->pos;
+        Vec3 gn_p = (gn == e->dyn_gate_idx) ? e->dyn_pos : gnext->pos;
         Vec3 p_now = e->pos;
-        float pd = dot3(sub3(e->ekf_prev_pos, gg->pos), gg->normal);
-        float nd = dot3(sub3(p_now, gg->pos), gg->normal);
-        float dist = norm3(sub3(p_now, gg->pos));
-        float dist_next = norm3(sub3(p_now, gnext->pos));
-        float nd_next = dot3(sub3(p_now, gnext->pos), gnext->normal);
+        float pd = dot3(sub3(e->ekf_prev_pos, gg_p), gg->normal);
+        float nd = dot3(sub3(p_now, gg_p), gg->normal);
+        float dist = norm3(sub3(p_now, gg_p));
+        float dist_next = norm3(sub3(p_now, gn_p));
+        float nd_next = dot3(sub3(p_now, gn_p), gnext->normal);
         if (pd < 0.0f && dist < 1.3f) e->ekf_approached = 1;
         int crossed = (pd < 0.0f && nd >= 0.0f && dist < gg->radius + 0.35f) ||
                       (e->ekf_approached && nd > 0.20f && dist < 1.05f);

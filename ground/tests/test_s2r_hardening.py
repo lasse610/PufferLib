@@ -280,3 +280,171 @@ def test_auto_label_real_walk_zero_click_pnp_accuracy():
             for gt in gt_corners for sh in range(4)
         )
         assert err < 10.0, f"Auto-label corner error too high: {err:.2f} px"
+
+
+def test_moving_hoop_tracker_unlabeled_zero_drone_ekf_poisoning():
+    """Verify dynamic moving hoop tracks smoothly from unlabeled quads (cid=-1) without moving drone EKF!"""
+    lib = _load_ekf_lib()
+    ekf = lib.ekf_api_new(3, 1, 2.6, 10.0, 20.0, 4, 1, 2, 0.015, 2)
+    # Gate 0 static (at x=2.0, y=-1.5), Gate 1 DYNAMIC moving hoop (home at x=2.2, y=0.0, z=1.2)
+    m_pos = np.array([2.0, -1.5, 1.2, 2.2, 0.0, 1.2], dtype=np.float32)
+    m_nrm = np.array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+    m_rad = np.array([0.35, 0.35], dtype=np.float32)
+    lib.ekf_api_set_map(ekf, 2, m_pos.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        m_nrm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        m_rad.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+    lib.ekf_api_set_dyn_gate(ekf, 1)
+    lib.ekf_api_set_on_ground(ekf, 1, 1.0)
+    p0 = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    v0 = np.zeros(3, dtype=np.float32)
+    r0 = np.zeros(3, dtype=np.float32)
+    lib.ekf_api_reset(ekf, p0.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                      v0.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                      r0.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), 1)
+
+    obs = np.zeros(23, dtype=np.float32)
+    st = np.zeros(11, dtype=np.float32)
+    gi = ctypes.c_int(1)
+    act = np.array([-1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    R = _rpy_to_R(0.0, 0.0, 0.0)
+
+    # Shift the true moving hoop +0.45 m in Y and +0.20 m in Z while feeding unlabeled cid=-1 quads!
+    true_dyn = np.array([2.2, 0.45, 1.40], dtype=np.float64)
+    cc = _gate_corners_np(true_dyn, np.array([1.0, 0.0, 0.0]), 0.35, 0.0)
+    uv = np.array([_project_uv(pt, p0.astype(np.float64), R, math.radians(20.0), np.zeros(3), TAN_HFOV2, TAN_VFOV2)
+                   for pt in cc], dtype=np.float32).reshape(-1)
+    val = np.array([1, 1, 1, 1], dtype=np.int32)
+    col = np.array([-1], dtype=np.int32)
+
+    for _ in range(35):
+        lib.ekf_api_step(ekf, act.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), 1, 1,
+                         uv.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                         val.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+                         col.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+                         obs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                         st.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), ctypes.byref(gi))
+
+    dyn_est = np.zeros(3, dtype=np.float32)
+    lib.ekf_api_get_dyn_pos(ekf, dyn_est.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+    # Drone EKF pose must remain COMPLETELY unpoisoned (< 1 mm shift!)
+    assert np.linalg.norm(st[0:3] - p0) < 1e-3, f"Moving hoop poisoned drone EKF: {st[0:3]}"
+    # Dynamic hoop tracker must converge right onto true_dyn (< 5 cm)!
+    err_dyn = float(np.linalg.norm(dyn_est - true_dyn))
+    assert err_dyn < 0.05, f"Moving hoop tracker error too high: {err_dyn*100:.1f} cm (est={dyn_est})"
+
+    # Round-3 C2: underground floor reflection of a low moving hoop (z=-0.52m) MUST be rejected!
+    refl_dyn = np.array([2.2, 0.45, -0.52], dtype=np.float64)
+    cc_r = _gate_corners_np(refl_dyn, np.array([1.0, 0.0, 0.0]), 0.35, 0.0)
+    uv_r = np.array([_project_uv(pt, p0.astype(np.float64), R, math.radians(20.0), np.zeros(3), TAN_HFOV2, TAN_VFOV2)
+                     for pt in cc_r], dtype=np.float32).reshape(-1)
+    for _ in range(10):
+        lib.ekf_api_step(ekf, act.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), 1, 1,
+                         uv_r.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                         val.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+                         col.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+                         obs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                         st.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), ctypes.byref(gi))
+    lib.ekf_api_get_dyn_pos(ekf, dyn_est.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+    assert dyn_est[2] > 0.80, f"Floor reflection hijacked moving hoop underground: z={dyn_est[2]}"
+    lib.ekf_api_free(ekf)
+
+
+def test_auto_label_survives_mount_rad_and_wrist_tilt_without_crsf():
+    """Round-3 C3: 6-DOF PnP auto-labeling must keep frames with 3.4 deg mount_rad + 8 deg wrist tilt & zero CRSF!"""
+    import cv2
+    cfg = load_track_config(GROUND / "fpv_track.example.json")
+    cfg["camera"]["mount_rad"] = [0.06, -0.05, 0.04]
+    g1 = cfg["gates"][1]
+    frames, rpys = [], []
+    for k in range(6):
+        pos = g1["pos"] - g1["normal"] * (1.5 + 0.12 * k) + np.array([0.0, -0.10 + 0.04 * k, 0.15])
+        R = _rpy_to_R(math.radians(8.0), math.radians(-5.0), 0.06 * (k - 2.5))  # 8-deg tilted wrist!
+        cc = _gate_corners_np(g1["pos"], g1["normal"], g1["radius"], 0.0)
+        pts640 = np.asarray([
+            [0.5 * W + uv[0] * TAN_HFOV2 * FX_NOM, 0.5 * H + uv[1] * TAN_VFOV2 * FY_NOM]
+            for uv in (_project_uv(pt, pos, R, math.radians(20.0), np.array([0.06, -0.05, 0.04]), TAN_HFOV2, TAN_VFOV2) for pt in cc)
+        ], dtype=np.float32)
+        im = np.full((120, 160, 3), 20, dtype=np.uint8)
+        cv2.polylines(im, [np.round(pts640 * 0.25).astype(np.int32).reshape(-1, 1, 2)], True, (255, 255, 255), 2)
+        frames.append(im)
+        rpys.append([0.0, 0.0, 0.0])  # NO CRSF at all!
+    X, Y = auto_label_frames(np.asarray(frames, np.uint8), np.asarray(rpys, np.float32),
+                             cfg, detector=None, use_led_bootstrap=True, max_reproj_px=12.0, review=False)
+    assert len(X) >= 5, f"6-DOF PnP auto-labeler dropped tilted/mounted frames: kept {len(X)}/6"
+
+
+def test_moving_hoop_does_not_block_static_ransac_relock_when_lost():
+    """Round-3 C2: when drone EKF is lost, a static gate near dyn_home MUST still re-lock drone EKF!"""
+    lib = _load_ekf_lib()
+    ekf = lib.ekf_api_new(3, 1, 2.6, 10.0, 20.0, 0, 1, 2, 0.015, 2)
+    # Gate 0 static at (2.0, 0.0, 1.2), Gate 1 dynamic at (2.2, 0.5, 1.2)
+    m_pos = np.array([2.0, 0.0, 1.2, 2.2, 0.5, 1.2], dtype=np.float32)
+    m_nrm = np.array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+    m_rad = np.array([0.35, 0.35], dtype=np.float32)
+    lib.ekf_api_set_map(ekf, 2, m_pos.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        m_nrm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        m_rad.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+    lib.ekf_api_set_dyn_gate(ekf, 1)
+    lib.ekf_api_set_on_ground(ekf, 0, 0.0)
+    # Drone is flying blind and drifted +0.55m in Y from EKF estimate (0, 0, 1.0) to (0.0, 0.55, 1.0)!
+    p_ekf0 = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    p_true = np.array([0.0, 0.55, 1.0], dtype=np.float64)
+    v0 = np.zeros(3, dtype=np.float32)
+    r0 = np.zeros(3, dtype=np.float32)
+    lib.ekf_api_reset(ekf, p_ekf0.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                      v0.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                      r0.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), 0)
+    obs = np.zeros(23, dtype=np.float32)
+    st = np.zeros(11, dtype=np.float32)
+    gi = ctypes.c_int(0)
+    # Hover thrust for twr_cap=2.6 (a0 = 2.0/2.6 - 1.0 -> ~1g) while covariance grows during blind window!
+    act = np.array([2.0 / 2.6 - 1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    for _ in range(35):
+        lib.ekf_api_step(ekf, act.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), 0, 0,
+                         None, None, None, obs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                         st.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), ctypes.byref(gi))
+    assert lib.ekf_api_blind_steps(ekf) >= 20
+    # Now show real static Gate 0 from drifted drone pose p_true!
+    R = _rpy_to_R(0.0, 0.0, 0.0)
+    cc0 = _gate_corners_np(np.array([2.0, 0.0, 1.2]), np.array([1.0, 0.0, 0.0]), 0.35, 0.0)
+    uv0 = np.array([_project_uv(pt, p_true, R, math.radians(20.0), np.zeros(3), TAN_HFOV2, TAN_VFOV2)
+                    for pt in cc0], dtype=np.float32).reshape(-1)
+    val = np.array([1, 1, 1, 1], dtype=np.int32)
+    col = np.array([-1], dtype=np.int32)
+    for _ in range(25):
+        lib.ekf_api_step(ekf, act.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), 1, 1,
+                         uv0.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                         val.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+                         col.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+                         obs.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                         st.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), ctypes.byref(gi))
+    # Static RANSAC must have re-locked drone onto p_true (blind_steps == 0 and shifted toward p_true)!
+    assert lib.ekf_api_blind_steps(ekf) == 0, f"Static RANSAC failed to re-lock: blind={lib.ekf_api_blind_steps(ekf)}"
+    assert st[1] > 0.25, f"Drone did not re-lock toward p_true.y=0.55: {st[0:3]}"
+    lib.ekf_api_free(ekf)
+
+
+def test_build_policy_obs_all_dims():
+    """Round-3 C4: shared build_policy_obs cleanly supports 23, 29, 30, and 33-D policies."""
+    from fpv_sitl.run_sitl import build_policy_obs
+    lib = _load_ekf_lib()
+    ekf = lib.ekf_api_new(3, 1, 2.6, 10.0, 20.0, 4, 1, 2, 0.015, 2)
+    m_pos = np.array([2.0, 0.0, 1.0, 3.0, 1.0, 1.0], dtype=np.float32)
+    m_nrm = np.array([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], dtype=np.float32)
+    m_rad = np.array([0.35, 0.35], dtype=np.float32)
+    lib.ekf_api_set_map(ekf, 2, m_pos.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        m_nrm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        m_rad.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+    lib.ekf_api_set_dyn_gate(ekf, 1)
+    obs23 = np.zeros(23, dtype=np.float32)
+    for d in (23, 29, 30, 33):
+        out = build_policy_obs(lib, ekf, obs23, d)
+        assert out.shape == (d,) and np.all(np.isfinite(out))
+    lib.ekf_api_free(ekf)
+
+
+def test_run_fpv_uses_battery_rx_time_index_4():
+    """Round-3 C1: verify run_fpv.py reads bat[4] (rx_time), never bat[3] (pct), for telem_stale!"""
+    src = (GROUND / "run_fpv.py").read_text()
+    assert "last_any_telem_t = max(last_any_telem_t, bat[4])" in src
+    assert "bat[3])" not in src

@@ -40,15 +40,46 @@ def _load_and_align_scan(scan_path: Path, y_up: bool = True):
         mesh = loaded.copy()
 
     if y_up:
-        # Auto-detect ARKit/glTF Y-up vs already-Z-up: indoor rooms are shorter vertically (~2-3.5m)
-        # than horizontally! Only rotate Rx(+90) if Y extent is clearly smaller than Z extent.
+        # glTF 2.0 (.glb/.gltf) is ALWAYS Y-up by spec; use vertical-extent heuristic only for .obj/.ply
         v0 = np.asarray(mesh.vertices, dtype=np.float64)
         ext = np.percentile(v0, 98, axis=0) - np.percentile(v0, 2, axis=0)
-        if ext[1] < ext[2] * 0.92:
+        is_gltf = scan_path.suffix.lower() in (".glb", ".gltf")
+        if is_gltf or ext[1] < ext[2] * 0.92:
             Rx90 = np.array([[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], dtype=np.float64)
             mesh.apply_transform(Rx90)
 
     v = np.asarray(mesh.vertices, dtype=np.float64)
+    # Level small ARKit scan tilt (1-5 deg) via RANSAC floor-plane fit on bottom vertices!
+    z_lo_all, z_hi_all = float(np.percentile(v[:, 2], 1)), float(np.percentile(v[:, 2], 99))
+    low_pts = v[v[:, 2] < z_lo_all + 0.25 * max(z_hi_all - z_lo_all, 1.0)]
+    if len(low_pts) >= 50:
+        rng = np.random.default_rng(0)
+        sub_fl = low_pts[rng.choice(len(low_pts), size=min(4000, len(low_pts)), replace=False)]
+        best_n, best_cnt = np.array([0.0, 0.0, 1.0]), -1
+        for _ in range(40):
+            p3 = sub_fl[rng.choice(len(sub_fl), size=3, replace=False)]
+            nrm = np.cross(p3[1] - p3[0], p3[2] - p3[0])
+            nn = float(np.linalg.norm(nrm))
+            if nn < 1e-4:
+                continue
+            nrm /= nn
+            if nrm[2] < 0:
+                nrm = -nrm
+            if nrm[2] < 0.94:  # ignore walls/sofas (>20 deg from horizontal)
+                continue
+            d = np.abs((sub_fl - p3[0]) @ nrm)
+            cnt = int(np.sum(d < 0.03))
+            if cnt > best_cnt:
+                best_cnt = cnt
+                best_n = nrm
+        if best_cnt > 100 and best_n[2] < 0.9999:
+            axis = np.cross(best_n, np.array([0.0, 0.0, 1.0]))
+            s_ang = float(np.linalg.norm(axis))
+            if s_ang > 1e-5:
+                R_lvl = trimesh.transformations.rotation_matrix(math.asin(min(1.0, s_ang)), axis / s_ang)
+                mesh.apply_transform(R_lvl)
+                v = np.asarray(mesh.vertices, dtype=np.float64)
+
     # Detect dominant floor Z via 2 cm histogram in the bottom 30% of vertical range
     z_lo_all, z_hi_all = float(np.percentile(v[:, 2], 1)), float(np.percentile(v[:, 2], 99))
     low_z = v[v[:, 2] < z_lo_all + 0.30 * max(z_hi_all - z_lo_all, 1.0), 2]
@@ -73,10 +104,11 @@ def extract_furniture_boxes(vertices: np.ndarray, room_bounds: list[float],
     into padded 3D axis-aligned keep-out boxes [cx, cy, cz, hx, hy, hz]."""
     xmin, xmax, ymin, ymax, _, zmax = room_bounds
     wall_margin = 0.22
+    # Cap top Z at min(zmax - 0.45, 1.95) so doorway lintels never bridge open doorways shut!
     mask = (
         (vertices[:, 0] > xmin + wall_margin) & (vertices[:, 0] < xmax - wall_margin) &
         (vertices[:, 1] > ymin + wall_margin) & (vertices[:, 1] < ymax - wall_margin) &
-        (vertices[:, 2] > 0.22) & (vertices[:, 2] < zmax - 0.40)
+        (vertices[:, 2] > 0.22) & (vertices[:, 2] < min(zmax - 0.45, 1.95))
     )
     pts = vertices[mask]
     if len(pts) < 50:
@@ -88,7 +120,6 @@ def extract_furniture_boxes(vertices: np.ndarray, room_bounds: list[float],
     ix = np.clip(((pts[:, 0] - xmin) / cell_m).astype(int), 0, gw - 1)
     iy = np.clip(((pts[:, 1] - ymin) / cell_m).astype(int), 0, gh - 1)
     grid[iy, ix] = 255
-    # Morphological close to merge nearby cushions/table edges, open to drop single-vertex LiDAR speckles
     k3 = np.ones((3, 3), np.uint8)
     grid = cv2.morphologyEx(grid, cv2.MORPH_CLOSE, k3)
     grid = cv2.morphologyEx(grid, cv2.MORPH_OPEN, k3)
@@ -103,13 +134,18 @@ def extract_furniture_boxes(vertices: np.ndarray, room_bounds: list[float],
         x1 = x0 + stats[lbl, cv2.CC_STAT_WIDTH] * cell_m
         y0 = ymin + stats[lbl, cv2.CC_STAT_TOP] * cell_m
         y1 = y0 + stats[lbl, cv2.CC_STAT_HEIGHT] * cell_m
-        sub = pts[(pts[:, 0] >= x0) & (pts[:, 0] <= x1) & (pts[:, 1] >= y0) & (pts[:, 1] <= y1)]
+        # Slice vertices belonging to THIS exact connected component (never adjacent furniture in AABB!)
+        sub = pts[labels[iy, ix] == lbl]
         if len(sub) < 20:
             continue
-        z_bot = float(np.percentile(sub[:, 2], 5))
+        z_bot_p5 = float(np.percentile(sub[:, 2], 5))
+        z_bot_p25 = float(np.percentile(sub[:, 2], 25))
         z_top = float(np.percentile(sub[:, 2], 98))
-        # Ground-resting furniture starts at z=0; elevated overhangs (tabletops) preserve z_bot!
-        z_lo = 0.0 if z_bot < 0.45 else max(0.0, z_bot - pad_m)
+        # Preserve elevated overhanging tabletops (even with thin legs!) while grounding solid sofas at z=0
+        if z_bot_p25 > 0.58 and z_top - z_bot_p25 < 0.35:
+            z_lo = max(0.0, z_bot_p25 - pad_m)
+        else:
+            z_lo = 0.0 if z_bot_p5 < 0.45 else max(0.0, z_bot_p5 - pad_m)
         z_hi = min(zmax, z_top + pad_m)
         cx, cy, cz = 0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z_lo + z_hi)
         hx = 0.5 * (x1 - x0) + pad_m
@@ -194,6 +230,20 @@ def main():
     cx_r, cy_r = 0.5 * (xmin + xmax), 0.5 * (ymin + ymax)
     z_g = min(1.30, max(0.50, 0.55 * zmax))
     pts = [[cx_r + rx * math.cos(2 * math.pi * k / 6), cy_r + ry * math.sin(2 * math.pi * k / 6), z_g] for k in range(6)]
+    # Nudge any starter gate out of detected furniture boxes (clear 0.35 m gate radius!)
+    for p in pts:
+        for _ in range(10):
+            hit = False
+            for cx_b, cy_b, cz_b, hx_b, hy_b, hz_b in boxes:
+                if (abs(p[0] - cx_b) < hx_b + 0.38 and abs(p[1] - cy_b) < hy_b + 0.38
+                        and abs(p[2] - cz_b) < hz_b + 0.35):
+                    hit = True
+                    dx, dy = p[0] - cx_b, p[1] - cy_b
+                    nrm = max(math.hypot(dx, dy), 1e-4)
+                    p[0] = float(np.clip(p[0] + 0.25 * dx / nrm, xmin + 0.55, xmax - 0.55))
+                    p[1] = float(np.clip(p[1] + 0.25 * dy / nrm, ymin + 0.55, ymax - 0.55))
+            if not hit:
+                break
     gates = []
     for k in range(6):
         t = np.array(pts[(k + 1) % 6]) - np.array(pts[(k - 1) % 6])

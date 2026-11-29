@@ -18,7 +18,8 @@ typedef struct {
     float vel_cap;          // >0 = smooth quadratic penalty above this speed (m/s)
     int track_diverse;      // 0 = ovals only, 1 = ovals + figure-8 + L-hairpins + chicanes + floor-standing W-slalom
     int obstacles;          // 0 = open room, 1 = random static 3D sofas, pillars, and overhanging tabletops!
-    int acrobat;            // 1 = add Split-S flat horizontal dive rings + narrow knife-edge vertical slots!
+    int acrobat;            // 1 = add Split-S steep dive rings + narrow knife-edge vertical slots!
+    int moving_hoop;        // 1 = one gate dynamically moves/bobs like a human holding a glowing hoop!
     float toss_prob;        // probability of mid-air upside-down tumbling hand-toss spawn!
     float alpha_dist;
     float crash_penalty;
@@ -31,6 +32,10 @@ typedef struct {
     FpvBox obstacles[FPV_MAX_OBSTACLES]; // static 3D room furniture/obstacles (sofas, tables, pillars)
     int n_obstacles;
     int slot_gate_idx;  // >=0 if this gate is flanked by narrow knife-edge slot pillars
+    int dyn_gate_idx;   // >=0 if this gate is dynamically moving (human-held hoop!)
+    Vec3 dyn_home;
+    Vec3 dyn_right;
+    float dyn_amp_r, dyn_amp_z, dyn_freq_r, dyn_freq_z, dyn_ph_r, dyn_ph_z, dyn_t;
     int track_id;       // increments whenever a new track is generated
     int* gate_idx;
     int* gates_passed;
@@ -471,6 +476,68 @@ static void fpv_race_env_reset(DroneEnv* env) {
             }
         }
     }
+
+    // Dynamic Moving Hoop setup (human holding & moving one glowing hoop smoothly mid-flight!)
+    s->dyn_gate_idx = -1;
+    s->dyn_t = 0.0f;
+    if (c->moving_hoop && n >= 4) {
+        int di = (int)(rand_r(rng) % (unsigned int)n);
+        if (di == s->slot_gate_idx) di = (di + 1) % n;
+        s->dyn_gate_idx = di;
+        s->dyn_home = s->gates[di].pos;
+        Vec3 gu;
+        fpv_gate_axes(s->gates[di].normal, &s->dyn_right, &gu);
+        float amp_r = rndf(0.32f, 0.58f, rng);
+        float amp_z = rndf(0.12f, 0.26f, rng);
+        // Shrink lateral sweep cleanly if a sofa/table/pillar sits inside the sweep corridor!
+        for (int tries = 0; tries < 4; tries++) {
+            int hit_obs = 0;
+            for (int oi = 0; oi < s->n_obstacles && !hit_obs; oi++) {
+                const FpvBox* b = &s->obstacles[oi];
+                for (int si = -2; si <= 2; si++) {
+                    Vec3 pt = add3(s->dyn_home, scalmul3(s->dyn_right, 0.5f * (float)si * amp_r));
+                    float dx = fabsf(pt.x - b->cx) - (b->hx + c->gate_radius);
+                    float dy = fabsf(pt.y - b->cy) - (b->hy + c->gate_radius);
+                    float dz = fabsf(pt.z - b->cz) - (b->hz + c->gate_radius);
+                    if (dx < 0.0f && dy < 0.0f && dz < 0.0f) { hit_obs = 1; break; }
+                }
+            }
+            if (!hit_obs) break;
+            amp_r *= 0.65f;
+        }
+        s->dyn_amp_r = amp_r;
+        s->dyn_amp_z = amp_z;
+        s->dyn_freq_r = rndf(0.20f, 0.38f, rng) * 2.0f * (float)M_PI;
+        s->dyn_freq_z = rndf(0.16f, 0.30f, rng) * 2.0f * (float)M_PI;
+        // Start smoothly from dyn_home at t=0 (zero tick-1 teleport!), random initial direction
+        s->dyn_ph_r = (rand_r(rng) & 1) ? 0.0f : (float)M_PI;
+        s->dyn_ph_z = (rand_r(rng) & 1) ? 0.0f : (float)M_PI;
+    }
+}
+
+static inline void fpv_race_step_moving_hoop(DroneEnv* env, float dt) {
+    if (env->task != TASK_FPV_RACE) return;
+    FpvRaceConfig* c = (FpvRaceConfig*)env->task_config;
+    FpvRaceState* s = (FpvRaceState*)env->task_state;
+    if (s->dyn_gate_idx < 0) return;
+    s->dyn_t += dt;
+    int di = s->dyn_gate_idx;
+    float ar = s->dyn_amp_r, az = s->dyn_amp_z;
+    float wr = s->dyn_freq_r, wz = s->dyn_freq_z;
+    float sr = sinf(wr * s->dyn_t + s->dyn_ph_r), cr = cosf(wr * s->dyn_t + s->dyn_ph_r);
+    float sz = sinf(wz * s->dyn_t + s->dyn_ph_z), cz = cosf(wz * s->dyn_t + s->dyn_ph_z);
+    float max_x = 0.5f * c->room_x - FPV_WALL_MARGIN - c->gate_radius;
+    float max_y = 0.5f * c->room_y - FPV_WALL_MARGIN - c->gate_radius;
+    Vec3 p = add3(s->dyn_home, scalmul3(s->dyn_right, ar * sr));
+    p.x = clampf(p.x, -max_x, max_x);
+    p.y = clampf(p.y, -max_y, max_y);
+    p.z = clampf(s->dyn_home.z + az * sz, c->gate_radius + 0.12f, c->room_z - c->gate_radius - 0.25f);
+    s->gates[di].pos = p;
+    s->gates[di].vel = (Vec3){
+        s->dyn_right.x * ar * wr * cr,
+        s->dyn_right.y * ar * wr * cr,
+        az * wz * cz,
+    };
 }
 
 static inline Quat fpv_spawn_quat(float yaw, unsigned int* rng) {

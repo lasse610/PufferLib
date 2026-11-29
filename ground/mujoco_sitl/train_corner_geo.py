@@ -276,7 +276,7 @@ def main():
     if args.extra_data:
         de = np.load(args.extra_data)
         Xe, Ye = de["X"], de["Y"]
-        nve = max(160, len(Xe) // 8)
+        nve = min(max(20, len(Xe) // 6), len(Xe) // 2)
         # Repeat extra walk data 2x so the model strongly learns ugly dotted-LED PVC gates too!
         X_tr = np.concatenate([X_tr, Xe[:-nve], Xe[:-nve]], axis=0)
         Y_tr = np.concatenate([Y_tr, Ye[:-nve], Ye[:-nve]], axis=0)

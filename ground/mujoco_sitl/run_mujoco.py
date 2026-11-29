@@ -188,7 +188,8 @@ def run_mujoco_episode(seed, policy, ekf_lib, twr_cap=2.8, duration_s=12.0,
             act = np.clip([a0, 6.0 * (r_des - re_) / 10.0, 6.0 * (p_des - pit_e) / 10.0, 3.0 * dyaw / 10.0],
                           -1.0, 1.0).astype(np.float32)
         else:
-            act = np.clip(policy.step(obs)[0], -1.0, 1.0).astype(np.float32)
+            from fpv_sitl.run_sitl import build_policy_obs
+            act = np.clip(policy.step(build_policy_obs(ekf_lib, ekf, obs, policy.obs_size))[0], -1.0, 1.0).astype(np.float32)
 
         elrs_queue.append((t_s + world.act_delay_ms * 1e-3, act.copy()))
         sag = world.sag_start + (world.sag_end - world.sag_start) * (tick / max(n_ticks, 1))

@@ -166,19 +166,24 @@ def calibrate_fisheye_camera(cfg: dict, out_path: str, device: int | str = 0,
                     cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_FAST_CHECK | cv2.CALIB_CB_NORMALIZE_IMAGE,
                 )
                 vis = frm.copy()
+                grab_now = False
                 if ok:
                     cv2.cornerSubPix(gray, corners, (5, 5), (-1, -1),
                                      (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.01))
                     cv2.drawChessboardCorners(vis, (cols, rows), corners, ok)
                     if time.monotonic() - last_cap_t > 0.8:
-                        objpoints.append(objp)
-                        imgpoints.append(corners.reshape(1, -1, 2))
-                        last_cap_t = time.monotonic()
-                        print(f"  captured {len(objpoints)}/{target_frames}", flush=True)
-                cv2.putText(vis, f"FISHEYE CAL: {len(objpoints)}/{target_frames} (Q to solve)",
-                            (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (0, 255, 160), 2)
+                        grab_now = True
+                cv2.putText(vis, f"FISHEYE CAL: {len(objpoints)}/{target_frames} (SPACE=grab Q=solve)",
+                            (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (0, 255, 160), 2)
                 cv2.imshow("Equidistant Fisheye Calibration", vis)
             key = cv2.waitKey(10) & 0xFF
+            if key == 32 and frm is not None and ok:
+                grab_now = True
+            if frm is not None and ok and grab_now:
+                objpoints.append(objp)
+                imgpoints.append(corners.reshape(1, -1, 2))
+                last_cap_t = time.monotonic()
+                print(f"  captured {len(objpoints)}/{target_frames}", flush=True)
             if key == ord("q") and len(objpoints) >= 10:
                 break
             if key == 27:
@@ -190,10 +195,17 @@ def calibrate_fisheye_camera(cfg: dict, out_path: str, device: int | str = 0,
     K = np.zeros((3, 3), dtype=np.float64)
     D = np.zeros((4, 1), dtype=np.float64)
     flags = cv2.fisheye.CALIB_RECOMPUTE_EXTRINSIC | cv2.fisheye.CALIB_CHECK_COND | cv2.fisheye.CALIB_FIX_SKEW
-    rms, K, D, _, _ = cv2.fisheye.calibrate(
-        objpoints, imgpoints, (W, H), K, D, None, None, flags,
-        (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 60, 1e-6),
-    )
+    try:
+        rms, K, D, _, _ = cv2.fisheye.calibrate(
+            objpoints, imgpoints, (W, H), K, D, None, None, flags,
+            (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 60, 1e-6),
+        )
+    except cv2.error:
+        flags_relaxed = cv2.fisheye.CALIB_RECOMPUTE_EXTRINSIC | cv2.fisheye.CALIB_FIX_SKEW
+        rms, K, D, _, _ = cv2.fisheye.calibrate(
+            objpoints, imgpoints, (W, H), K, D, None, None, flags_relaxed,
+            (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 60, 1e-6),
+        )
     print(f"Equidistant fisheye calibration RMS = {rms:.3f} px\nK_in =\n{np.round(K, 2)}\nD = {np.round(D.ravel(), 5).tolist()}")
     out_cfg = {
         **cfg,
@@ -303,14 +315,15 @@ def run_bench(cfg: dict, device: int | str, link: CrsfLink | None, detector, sho
                 a_test[0] = 0.0  # hover_throttle preview on Betaflight Receiver tab
             ch_us = act_to_bf_aetr_us(
                 a_test, twr_cap=float(cfg.get("drone", {}).get("twr_cap", 2.6)),
-                hover_throttle=float(cfg.get("drone", {}).get("hover_throttle", 0.32)),
+                hover_throttle=float(cfg.get("drone", {}).get("hover_throttle", 0.28)),
                 gamma=float(cfg.get("drone", {}).get("gamma", 2.0)),
+                min_idle=float(cfg.get("drone", {}).get("min_idle", 0.04)),
                 arm=False, angle_mode=angle_flag,
             )
             if stick_mode == 4:
-                # Override thr_us even while disarmed so Receiver tab shows exact hover_throttle!
-                u_h = float(cfg.get("drone", {}).get("hover_throttle", 0.32))
-                ch_us[2] = 1000.0 + 1000.0 * np.clip((u_h - 0.04) / 0.96, 0.0, 1.0)
+                u_h = float(cfg.get("drone", {}).get("hover_throttle", 0.28))
+                m_idle = float(cfg.get("drone", {}).get("min_idle", 0.04))
+                ch_us[2] = 1000.0 + 1000.0 * np.clip((u_h - m_idle) / max(1.0 - m_idle, 1e-3), 0.0, 1.0)
             if link is not None:
                 link.send_us(ch_us)
                 att = link.telemetry.attitude
@@ -491,6 +504,9 @@ class SafetyController:
             ekf_lib.ekf_api_set_obstacles(self.ekf, len(obs_boxes), arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
         mount_rad = cfg.get("camera", {}).get("mount_rad", [0.0, 0.0, 0.0])
         ekf_lib.ekf_api_set_mount(self.ekf, float(mount_rad[0]), float(mount_rad[1]), float(mount_rad[2]))
+        dyn_gidx = int(cfg.get("moving_gate_idx", -1))
+        if 0 <= dyn_gidx < self.ng:
+            ekf_lib.ekf_api_set_dyn_gate(self.ekf, dyn_gidx)
 
     def disarm_now(self):
         self.abort_flag = True
@@ -650,7 +666,7 @@ class SafetyController:
                     bat = self.link.telemetry.battery
                     if bat is not None and bat[0] > 0.1:
                         vbat = float(bat[0])
-                        last_any_telem_t = max(last_any_telem_t, bat[3])
+                        last_any_telem_t = max(last_any_telem_t, bat[4])  # bat = (volts, amps, mah, pct, rx_time)
                     ls = self.link.telemetry.link_stats
                     if ls is not None:
                         # link_stats = (lq, rssi, snr, t) -> index [0] is LQ (0..100%), NEVER index [1] (RSSI dBm)!
@@ -770,8 +786,9 @@ class SafetyController:
                 elif phase == "ANGLE_BLIND_LAND":
                     land_ticks += 1
                     if land_ticks >= 140:  # 1.4s gentle ramp-down -> disarm (prevents Airmode floor thrashing!)
-                        end_reason = "blind_landed"
-                        print("BLIND ANGLE DESCENT COMPLETE -> DISARMED!", flush=True)
+                        if end_reason == "disarmed":
+                            end_reason = "blind_landed"
+                        print(f"BLIND ANGLE DESCENT COMPLETE ({end_reason}) -> DISARMED!", flush=True)
                         break
 
                 # 4. Compute control action
@@ -792,7 +809,12 @@ class SafetyController:
                     a0 = (t_ratio - 1.0) / cap_span if t_ratio >= 1.0 else (t_ratio - 1.0)
                     act = np.array([a0, 0.0, 0.0, 0.0], dtype=np.float32)
                 elif phase == "ACRO_RACE":
-                    if self.policy.obs_size == 30:
+                    if self.policy.obs_size == 33:
+                        sn = float(self.ekf_lib.ekf_api_get_slot_narrow(self.ekf))
+                        gvb = np.zeros(3, dtype=np.float32)
+                        self.ekf_lib.ekf_api_get_dyn_vel_body(self.ekf, gvb.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+                        p_obs = np.concatenate([obs, prox6, np.array([sn], dtype=np.float32), gvb])
+                    elif self.policy.obs_size == 30:
                         sn = float(self.ekf_lib.ekf_api_get_slot_narrow(self.ekf))
                         p_obs = np.concatenate([obs, prox6, np.array([sn], dtype=np.float32)])
                     elif self.policy.obs_size == 29:
@@ -818,23 +840,31 @@ class SafetyController:
                 if self.link is not None and not self.dry_run:
                     self.link.send_us(ch_us)
 
-                # 5. Non-blocking camera frame grab (with optional dual-field 480i unpacking for 30fps UVC -> 60Hz!)
+                # 5. Non-blocking camera frame grab (with timestamp-exact dual-field 480i unpacking!)
                 frm, _, seq2 = cap.latest(seq)
                 has_cam = 0
                 dets = []
                 cam_field = "even"
+                cam_lag_use = self.cam_delay
                 if frm is not None:
                     seq = seq2
                     has_cam = 1
                     last_vis_frm = frm
                     if self.dual_field:
+                        # Interlaced 480i: older field ("even") is ~16.7ms (~2 ticks) older than frame arrival;
+                        # newer field ("odd") unpacked 1 tick later is ~1 tick older than that tick!
+                        cam_lag_use = self.cam_delay + 2
                         pending_odd_frm = frm
-                        pending_odd_tick = tick + 2  # unpack odd field ~16-20ms later!
+                        pending_odd_tick = tick + 1
                 elif self.dual_field and pending_odd_frm is not None and tick >= pending_odd_tick:
                     frm = pending_odd_frm
                     pending_odd_frm = None
                     has_cam = 1
                     cam_field = "odd"
+                    cam_lag_use = self.cam_delay + max(0, tick - pending_odd_tick + 1)
+
+                if self.dual_field and has_cam:
+                    self.ekf_lib.ekf_api_set_obs_lag(self.ekf, int(cam_lag_use))
 
                 if has_cam and frm is not None and self.detector is not None:
                     t_d0 = time.perf_counter()

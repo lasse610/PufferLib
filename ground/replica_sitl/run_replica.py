@@ -168,7 +168,8 @@ class ReplicaApartmentWorld(MuJoCoWhoopWorld):
 
     def __init__(self, gates_true, obj_path, tex_path, seed=0, analog_fx=True,
                  all_white_gates=False, ugly_gates=False, monochrome=False, brutal_analog=True,
-                 extra_table_box=None, extra_pillars=None):
+                 extra_table_box=None, extra_pillars=None, moving_gate_idx=-1, drone_radius=0.048,
+                 profile_id=1):
         self.rng = np.random.default_rng(seed)
         self.room = (6.8, 4.0, 2.8)
         self.gates_true = gates_true
@@ -198,17 +199,34 @@ class ReplicaApartmentWorld(MuJoCoWhoopWorld):
             self._dist_map_x = und[:, :, 0].astype(np.float32)
             self._dist_map_y = und[:, :, 1].astype(np.float32)
 
-        # Hidden randomized tinywhoop physics (same realistic OOD distribution!)
-        self.mass = 0.030 * float(self.rng.uniform(0.90, 1.10))
-        self.inertia = np.array([1.5e-5, 1.5e-5, 2.6e-5]) * self.rng.uniform(0.88, 1.12, 3)
+        # Hidden randomized airframe physics matching profile_id (1=75mm 1S whoop, 3=Mobula8 V3 85mm 2S!)
+        if profile_id == 3:
+            self.nom_mass = 0.072
+            self.nom_I = np.array([4.5e-5, 4.5e-5, 7.8e-5])
+            self.nom_arm = 0.0425
+            self.nom_k_thrust = 5.0e-10
+            self.mass = self.nom_mass * float(self.rng.uniform(0.90, 1.10))
+            self.inertia = self.nom_I * self.rng.uniform(0.88, 1.12, 3)
+            self.arm_len = self.nom_arm * float(self.rng.uniform(0.95, 1.05))
+            self.k_thrust = self.nom_k_thrust * float(self.rng.uniform(0.90, 1.10))
+            self.max_rpm = 40000.0
+            self.tau_up = float(self.rng.uniform(0.028, 0.040))
+            self.tau_down = float(self.rng.uniform(0.044, 0.060))
+        else:
+            self.nom_mass = 0.030
+            self.nom_I = np.array([1.5e-5, 1.5e-5, 2.6e-5])
+            self.nom_arm = 0.0375
+            self.nom_k_thrust = 1.38e-10
+            self.mass = self.nom_mass * float(self.rng.uniform(0.90, 1.10))
+            self.inertia = self.nom_I * self.rng.uniform(0.88, 1.12, 3)
+            self.arm_len = self.nom_arm * float(self.rng.uniform(0.95, 1.05))
+            self.k_thrust = self.nom_k_thrust * float(self.rng.uniform(0.90, 1.10))
+            self.max_rpm = 45000.0
+            self.tau_up = float(self.rng.uniform(0.022, 0.032))
+            self.tau_down = float(self.rng.uniform(0.036, 0.050))
         self.inertia[2] = min(self.inertia[2], 0.95 * (self.inertia[0] + self.inertia[1]))
         self.com_off = self.rng.uniform(-0.002, 0.002, 3)
-        self.arm_len = 0.0375 * float(self.rng.uniform(0.95, 1.05))
-        self.k_thrust = 1.38e-10 * float(self.rng.uniform(0.90, 1.10))
         self.k_yaw = 0.006 * float(self.rng.uniform(0.90, 1.10))
-        self.max_rpm = 45000.0
-        self.tau_up = float(self.rng.uniform(0.022, 0.032))
-        self.tau_down = float(self.rng.uniform(0.036, 0.050))
         self.b_drag_lin = float(self.rng.uniform(0.018, 0.032))
         self.cd2_xy = float(self.rng.uniform(0.0025, 0.0050))
         self.cd2_z = float(self.rng.uniform(0.006, 0.011))
@@ -239,13 +257,13 @@ class ReplicaApartmentWorld(MuJoCoWhoopWorld):
         xyaxes = f"{cam_right_r[0]:.5f} {cam_right_r[1]:.5f} {cam_right_r[2]:.5f} {cam_up_r[0]:.5f} {cam_up_r[1]:.5f} {cam_up_r[2]:.5f}"
 
         gate_xml = []
+        moving_xml = []
         for gid, g in enumerate(gates_true):
+            dst = moving_xml if gid == moving_gate_idx else gate_xml
             cc = gate_corners(g["pos"], g["normal"], g["radius"], g.get("roll", 0.0))
             bgr = GATE_BGR[gid % len(GATE_BGR)]
             led_rgba = "0.97 0.97 0.97 1.0" if all_white_gates else f"{bgr[2]/255:.3f} {bgr[1]/255:.3f} {bgr[0]/255:.3f} 1.0"
             if ugly_gates:
-                # Realistic DIY €5 PVC/foam gate: matte grey-black pipe (ZERO emission!) +
-                # choppy discrete dotted LED beads every ~8 cm + dark corner tape elbows + slight sag!
                 pvc_rgba = "0.24 0.25 0.27 1.0"
                 bars = [
                     (cc[0], cc[1], pvc_rgba, f"g{gid}_t"),
@@ -254,30 +272,26 @@ class ReplicaApartmentWorld(MuJoCoWhoopWorld):
                     (cc[2], cc[3], pvc_rgba, f"g{gid}_b"),
                 ]
                 for a, b, rgba, bname in bars:
-                    # Slight real-world pipe bow/sag at midpoint!
                     mid = 0.5 * (a + b) + self.rng.normal(0.0, 0.008, 3)
-                    gate_xml.append(
+                    dst.append(
                         f'<geom name="{bname}_1" type="capsule" fromto="{a[0]:.4f} {a[1]:.4f} {a[2]:.4f} '
                         f'{mid[0]:.4f} {mid[1]:.4f} {mid[2]:.4f}" size="0.022" rgba="{rgba}" contype="1" conaffinity="1"/>'
                     )
-                    gate_xml.append(
+                    dst.append(
                         f'<geom name="{bname}_2" type="capsule" fromto="{mid[0]:.4f} {mid[1]:.4f} {mid[2]:.4f} '
                         f'{b[0]:.4f} {b[1]:.4f} {b[2]:.4f}" size="0.022" rgba="{rgba}" contype="1" conaffinity="1"/>'
                     )
-                    # Discrete dotted LED beads (8 per side, dark PVC gaps between beads!)
                     for bi in range(8):
                         t_b = (bi + 0.5) / 8.0
                         bp = (1.0 - t_b) * a + t_b * b
-                        # Occasional dim/dead LED bead like a cheap €15 strip!
                         if self.rng.random() < 0.06:
                             continue
-                        gate_xml.append(
+                        dst.append(
                             f'<geom name="{bname}_led{bi}" type="sphere" pos="{bp[0]:.4f} {bp[1]:.4f} {bp[2]:.4f}" '
                             f'size="0.025" rgba="{led_rgba}" material="led_mat" contype="0" conaffinity="0"/>'
                         )
-                # Bulky dark electrical-tape elbows at corners
                 for ci, pt in enumerate(cc):
-                    gate_xml.append(
+                    dst.append(
                         f'<geom name="g{gid}_elb{ci}" type="sphere" pos="{pt[0]:.4f} {pt[1]:.4f} {pt[2]:.4f}" '
                         f'size="0.026" rgba="0.14 0.14 0.16 1.0" contype="0" conaffinity="0"/>'
                     )
@@ -289,18 +303,21 @@ class ReplicaApartmentWorld(MuJoCoWhoopWorld):
                     (cc[2], cc[3], "0.97 0.97 0.99 1.0", f"g{gid}_b"),
                 ]
                 for a, b, rgba, bname in bars:
-                    gate_xml.append(
+                    dst.append(
                         f'<geom name="{bname}" type="capsule" fromto="{a[0]:.4f} {a[1]:.4f} {a[2]:.4f} '
                         f'{b[0]:.4f} {b[1]:.4f} {b[2]:.4f}" size="0.022" rgba="{rgba}" '
                         f'material="led_mat" contype="1" conaffinity="1"/>'
                     )
-            for li, pt in enumerate([cc[2], cc[3]]):
-                if pt[2] > 0.05:
-                    gate_xml.append(
-                        f'<geom name="g{gid}_leg{li}" type="capsule" fromto="{pt[0]:.4f} {pt[1]:.4f} 0.0 '
-                        f'{pt[0]:.4f} {pt[1]:.4f} {pt[2]:.4f}" size="0.015" rgba="0.16 0.16 0.18 1.0" '
-                        f'contype="0" conaffinity="0"/>'
-                    )
+            if gid != moving_gate_idx:
+                for li, pt in enumerate([cc[2], cc[3]]):
+                    if pt[2] > 0.05:
+                        dst.append(
+                            f'<geom name="g{gid}_leg{li}" type="capsule" fromto="{pt[0]:.4f} {pt[1]:.4f} 0.0 '
+                            f'{pt[0]:.4f} {pt[1]:.4f} {pt[2]:.4f}" size="0.015" rgba="0.16 0.16 0.18 1.0" '
+                            f'contype="0" conaffinity="0"/>'
+                        )
+        if moving_xml:
+            gate_xml.append(f'<body name="moving_hoop" mocap="true" pos="0 0 0">{"".join(moving_xml)}</body>')
 
         table_xml = ""
         if extra_table_box is not None:
@@ -365,7 +382,7 @@ class ReplicaApartmentWorld(MuJoCoWhoopWorld):
     <body name="whoop" pos="0 2.5 0.15">
       <freejoint name="whoop_free"/>
       <inertial pos="{self.com_off[0]:.5f} {self.com_off[1]:.5f} {self.com_off[2]:.5f}" mass="{self.mass:.5f}" diaginertia="{self.inertia[0]:.7f} {self.inertia[1]:.7f} {self.inertia[2]:.7f}"/>
-      <geom name="whoop_frame" type="cylinder" size="0.048 0.016" rgba="0.15 0.85 0.95 1" contype="1" conaffinity="1"/>
+      <geom name="whoop_frame" type="cylinder" size="{drone_radius:.3f} 0.016" rgba="0.15 0.85 0.95 1" contype="1" conaffinity="1"/>
       <camera name="fpv" pos="0.025 0 0.012" xyaxes="{xyaxes}" fovy="{self._fovy_render:.2f}"/>
     </body>
   </worldbody>
@@ -379,13 +396,18 @@ class ReplicaApartmentWorld(MuJoCoWhoopWorld):
         self.prev_w = np.zeros(3)
         self.sp_lpf = np.zeros(2)
         self._prev_field = None
+        self.moving_gate_idx = moving_gate_idx
+
+    def set_moving_hoop_offset(self, dpos_xyz):
+        if self.moving_gate_idx >= 0 and self.model.nmocap > 0:
+            self.data.mocap_pos[0] = dpos_xyz
 
 
 def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, takeoff_s=1.5,
-                        track="oval", under_table=False, land_after_gates=0, hand_toss=False, all_white=False,
-                        ugly_gates=False, monochrome=False, brutal_analog=True, crsf_drop_prob=0.0,
-                        detector_kind="geo", onnx_path=None, cnn_thresh=0.25, erase_color=False,
-                        save_snap=False, record_mp4=""):
+                        track="oval", under_table=False, land_after_gates=0, hand_toss=False,
+                        moving_hoop=False, profile_id=1, all_white=False, ugly_gates=False, monochrome=False,
+                        brutal_analog=True, crsf_drop_prob=0.0, detector_kind="geo", onnx_path=None,
+                        cnn_thresh=0.25, erase_color=False, save_snap=False, record_mp4=""):
     rng = np.random.default_rng(seed)
     gates_true, gates_map = build_replica_living_room_track(rng, track=track)
     extra_table_box = None
@@ -410,11 +432,19 @@ def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, tak
             [g2["pos"][0] - gr[0] * off, g2["pos"][1] - gr[1] * off, 1.39, ph, ph, 1.39],
             [g2["pos"][0] + gr[0] * off, g2["pos"][1] + gr[1] * off, 1.39, ph, ph, 1.39],
         ], dtype=np.float32)
+    dyn_idx = min(5, len(gates_true) - 1) if moving_hoop else -1  # Human standing on open carpet holding moving hoop!
+    dyn_home = gates_true[dyn_idx]["pos"].copy() if dyn_idx >= 0 else None
+    dyn_right = None
+    if dyn_idx >= 0:
+        n_d = gates_true[dyn_idx]["normal"]
+        dyn_right = np.array([n_d[1], -n_d[0], 0.0], dtype=np.float64)
+        dyn_right /= max(float(np.linalg.norm(dyn_right)), 1e-6)
     world = ReplicaApartmentWorld(
         gates_true, REPLICA_DIR / "apartment_1.obj", REPLICA_DIR / "apartment_1.png",
         seed=int(seed + 4000), analog_fx=True, all_white_gates=all_white,
         ugly_gates=ugly_gates, monochrome=monochrome, brutal_analog=brutal_analog,
-        extra_table_box=extra_table_box, extra_pillars=extra_pillars,
+        extra_table_box=extra_table_box, extra_pillars=extra_pillars, moving_gate_idx=dyn_idx,
+        drone_radius=0.112 if track == "acrobat" else 0.048, profile_id=profile_id,
     )
     # Realistic 1S LiHV battery voltage sag scaled to episode length (~13% sag over 30s!)
     world.sag_end = world.sag_start - float(rng.uniform(0.08, 0.16)) * min(duration_s / 30.0, 1.5)
@@ -460,7 +490,7 @@ def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, tak
         init_v = np.zeros(3, dtype=np.float32)
         init_rpy = np.ascontiguousarray([0.0, 0.0, yaw0 + rng.normal(0.0, 0.05)], dtype=np.float32)
 
-    ekf = ekf_lib.ekf_api_new(1, 1, twr_cap, 10.0, 20.0, 4, 1, 2, 0.015, 2)
+    ekf = ekf_lib.ekf_api_new(profile_id, 1, twr_cap, 10.0, 20.0, 4, 1, 2, 0.015, 2)
     ng = len(gates_map)
     m_pos = np.ascontiguousarray(np.array([g["pos"] for g in gates_map], dtype=np.float32).ravel())
     m_nrm = np.ascontiguousarray(np.array([g["normal"] for g in gates_map], dtype=np.float32).ravel())
@@ -481,6 +511,8 @@ def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, tak
     furn_flat = np.ascontiguousarray(furn_map.ravel(), dtype=np.float32)
     ekf_lib.ekf_api_set_obstacles(ekf, len(furn_map), furn_flat.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
     ekf_lib.ekf_api_set_room(ekf, -3.65, 3.45, 0.85, 4.85, 0.0, 2.78)
+    if dyn_idx >= 0:
+        ekf_lib.ekf_api_set_dyn_gate(ekf, dyn_idx)
     ekf_lib.ekf_api_reset(
         ekf,
         init_p.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
@@ -563,6 +595,13 @@ def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, tak
 
     for tick in range(n_ticks + (800 if land_after_gates > 0 else 0)):
         t_s = tick * 0.01
+        if dyn_idx >= 0 and dyn_home is not None and dyn_right is not None:
+            # Smooth human-held moving glowing hoop (+-0.55m sideways, +-0.24m up/down, never clips floor!)
+            dpos = dyn_right * (0.55 * np.sin(2.0 * np.pi * 0.36 * t_s)) + np.array([0.0, 0.0, 0.24 * np.sin(2.0 * np.pi * 0.27 * t_s + 0.8)])
+            p_new = dyn_home + dpos
+            p_new[2] = float(np.clip(p_new[2], 0.45, 2.25))
+            gates_true[dyn_idx]["pos"] = p_new
+            world.set_moving_hoop_offset(p_new - dyn_home)
         if phase == "TAKEOFF":
             p_std = float(ekf_lib.ekf_api_pos_std(ekf))
             blind_st = int(ekf_lib.ekf_api_blind_steps(ekf))
@@ -615,7 +654,12 @@ def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, tak
             act = _pd_hover_cmd(np.array([hover_target[0], hover_target[1], z_ref]), yaw_hover_ref,
                                 max_tilt_deg=12.0, boost=(1.5 if tick < 15 else 0.0))
         elif phase == "ACRO_RACE":
-            if policy.obs_size == 30:
+            if policy.obs_size == 33:
+                sn = float(ekf_lib.ekf_api_get_slot_narrow(ekf))
+                gvb = np.zeros(3, dtype=np.float32)
+                ekf_lib.ekf_api_get_dyn_vel_body(ekf, gvb.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+                p_obs = np.concatenate([obs, prox6, np.array([sn], dtype=np.float32), gvb])
+            elif policy.obs_size == 30:
                 sn = float(ekf_lib.ekf_api_get_slot_narrow(ekf))
                 p_obs = np.concatenate([obs, prox6, np.array([sn], dtype=np.float32)])
             elif policy.obs_size == 29:
@@ -808,6 +852,8 @@ def main():
     ap.add_argument("--under-table", action="store_true", help="Place a solid wooden dining table directly over the lowest floor-standing gate!")
     ap.add_argument("--land-after-gates", type=int, default=0, help="Autonomously brake, return to pad, and land cleanly after N gates")
     ap.add_argument("--hand-toss", action="store_true", help="Launch upside-down & tumbling in mid-air (146-180 deg inverted!)")
+    ap.add_argument("--moving-hoop", action="store_true", help="Last gate (Gate 5) smoothly moves/bobs like a human holding a glowing hoop!")
+    ap.add_argument("--profile", type=int, default=1, help="Airframe profile_id (1=75mm 1S whoop, 3=Mobula8 V3 85mm 2S)")
     ap.add_argument("--all-white", action="store_true")
     ap.add_argument("--ugly-gates", action="store_true", help="DIY matte grey PVC tubes + discrete dotted LED beads + dark tape elbows + sag")
     ap.add_argument("--monochrome", action="store_true")
@@ -829,7 +875,7 @@ def main():
         r = run_replica_episode(
             args.seed0 + k, policy, ekf_lib, twr_cap=args.twr_cap, duration_s=args.duration,
             track=args.track, under_table=args.under_table, land_after_gates=args.land_after_gates,
-            hand_toss=args.hand_toss, all_white=args.all_white, ugly_gates=args.ugly_gates,
+            hand_toss=args.hand_toss, moving_hoop=args.moving_hoop, profile_id=args.profile, all_white=args.all_white, ugly_gates=args.ugly_gates,
             monochrome=args.monochrome, brutal_analog=args.brutal_analog, crsf_drop_prob=args.crsf_drop,
             detector_kind=args.detector, onnx_path=args.onnx, cnn_thresh=args.cnn_thresh,
             erase_color=args.erase_color,

@@ -121,24 +121,116 @@ def project_all_gates_to_labels(gates: list[dict], cam_pos: np.ndarray, R_bw: np
     return Y, n_vis_gates
 
 
+def _solve_6dof_camera_pnp(dets: list, gates: list[dict], prev_pos: np.ndarray | None = None):
+    """Solve full 6-DOF camera pose (R_cw, tvec, cam_pos) directly via cv2.SOLVEPNP_SQPNP on the
+    largest 4-corner anchor detection. Completely immune to mount_rad offsets & wrist tilt without CRSF!"""
+    K_px = np.array([[FX_NOM, 0.0, 0.5 * W], [0.0, FY_NOM, 0.5 * H], [0.0, 0.0, 1.0]], dtype=np.float64)
+    # Pick largest 4-corner quad as anchor
+    anchor_px = None
+    best_area = -1.0
+    for _, val4, _, px in dets:
+        if sum(val4) < 4:
+            continue
+        p = np.asarray(px, dtype=np.float64).reshape(4, 2)
+        c = p.mean(axis=0)
+        p = p[np.argsort(np.arctan2(p[:, 1] - c[1], p[:, 0] - c[0]))]
+        area = 0.5 * abs(sum(float(p[k, 0] * p[(k + 1) & 3, 1] - p[(k + 1) & 3, 0] * p[k, 1]) for k in range(4)))
+        if area > best_area:
+            best_area = area
+            anchor_px = p
+    if anchor_px is None:
+        return None, None, None, None
+
+    best_score = -1e9
+    best_res = (None, None, None, None)
+    for gi, g in enumerate(gates):
+        cw = _gate_corners_np(g["pos"], g["normal"], g["radius"], 0.0)
+        for flip in (False, True):
+            cw_u = cw[::-1] if flip else cw
+            for sh in range(4):
+                obj = np.ascontiguousarray(np.roll(cw_u, -sh, axis=0), dtype=np.float64)
+                ok, rvec, tvec = cv2.solvePnP(obj, anchor_px, K_px, None, flags=cv2.SOLVEPNP_SQPNP)
+                if not ok:
+                    continue
+                R_cw, _ = cv2.Rodrigues(rvec)
+                t_c = tvec.reshape(3)
+                cam_pos = (-R_cw.T @ t_c).ravel()
+                if not np.all(np.isfinite(cam_pos)) or cam_pos[2] < -0.15 or cam_pos[2] > 3.2:
+                    continue
+                if float((R_cw @ g["pos"] + t_c)[2]) < 0.25:
+                    continue
+                # Score multi-gate support across all detections in pixel space
+                inliers = 0
+                err_sum = 0.0
+                for _, vd, _, px_o in dets:
+                    if sum(vd) < 3:
+                        continue
+                    po = np.asarray(px_o, dtype=np.float64).reshape(4, 2)
+                    b_err = 1e9
+                    for go in gates:
+                        cwo = _gate_corners_np(go["pos"], go["normal"], go["radius"], 0.0)
+                        pc = (R_cw @ cwo.T).T + t_c
+                        if np.any(pc[:, 2] < 0.20):
+                            continue
+                        pr = np.column_stack([0.5 * W + FX_NOM * pc[:, 0] / pc[:, 2],
+                                              0.5 * H + FY_NOM * pc[:, 1] / pc[:, 2]])
+                        for sho in range(4):
+                            for cand in (pr, pr[::-1]):
+                                e = float(np.mean(np.linalg.norm(po - np.roll(cand, -sho, axis=0), axis=1)))
+                                if e < b_err:
+                                    b_err = e
+                    if b_err < 25.0:
+                        inliers += 1
+                        err_sum += b_err
+                smooth = -4.0 * float(np.linalg.norm(cam_pos - prev_pos)) if prev_pos is not None else 0.0
+                score = inliers * 30.0 - err_sum + smooth
+                if score > best_score:
+                    best_score = score
+                    best_res = (R_cw, t_c, cam_pos, anchor_px)
+    return best_res
+
+
+def project_all_gates_6dof(gates: list[dict], R_cw: np.ndarray, t_c: np.ndarray) -> tuple[np.ndarray, int]:
+    """Project all mapped 3D gates directly from full 6-DOF camera (R_cw, t_c) into Y (6, 4, 3)."""
+    Y = np.zeros((6, 4, 3), dtype=np.float32)
+    n_vis_gates = 0
+    for gi, g in enumerate(gates[:6]):
+        cc = _gate_corners_np(g["pos"], g["normal"], g["radius"], 0.0)
+        pc = (R_cw @ cc.T).T + t_c
+        n_ok = 0
+        pts_px = []
+        for k in range(4):
+            if pc[k, 2] < 0.20:
+                pts_px.append((0.0, 0.0, 0.0))
+                continue
+            px = 0.5 * W + FX_NOM * pc[k, 0] / pc[k, 2]
+            py = 0.5 * H + FY_NOM * pc[k, 1] / pc[k, 2]
+            vis = 1.0 if (4.0 <= px <= W - 4.0 and 4.0 <= py <= H - 4.0) else 0.0
+            if vis > 0.5:
+                n_ok += 1
+            pts_px.append((px, py, vis))
+        if n_ok >= 3:
+            vis_xy = np.array([[p[0], p[1]] for p in pts_px if p[2] > 0.5])
+            span = float(np.linalg.norm(vis_xy.max(axis=0) - vis_xy.min(axis=0)))
+            if span >= 18.0:
+                for k in range(4):
+                    Y[gi, k] = pts_px[k]
+                n_vis_gates += 1
+    return Y, n_vis_gates
+
+
 def auto_label_frames(frames_160: np.ndarray, rpys: np.ndarray, cfg: dict,
                       detector: GeoGateDetector | None = None,
                       use_led_bootstrap: bool = False,
                       max_reproj_px: float = 10.0,
                       review: bool = False) -> tuple[np.ndarray, np.ndarray]:
-    """Solve 6-DOF pose on each recorded walk frame via PnP and auto-project all 3D gate labels!"""
+    """Solve full 6-DOF camera pose via PnP on each walk frame and auto-project all 3D gate labels!
+    Works cleanly with arbitrary camera mount_rad and arbitrary wrist tilt even without CRSF!"""
     gates = cfg["gates"]
-    gate_pos = np.array([g["pos"] for g in gates], dtype=np.float64)
-    gate_nrm = np.array([g["normal"] for g in gates], dtype=np.float64)
-    gate_rad = np.array([g["radius"] for g in gates], dtype=np.float64)
-    cam_pitch_rad = math.radians(float(cfg.get("camera", {}).get("pitch_deg", 20.0)))
-    mount_rad = np.asarray(cfg.get("camera", {}).get("mount_rad", [0.0, 0.0, 0.0]), dtype=np.float64)
-
     X_out, Y_out = [], []
     prev_pos = None
     for i in range(len(frames_160)):
         im160 = frames_160[i]
-        # Detector runs on undistorted 160x120 expanded to 640x480 (since frames are already undistorted!)
         dets = []
         if detector is not None:
             raw = detector.detect(cv2.resize(im160, (W, H), interpolation=cv2.INTER_LINEAR), field="full")
@@ -148,26 +240,23 @@ def auto_label_frames(frames_160: np.ndarray, rpys: np.ndarray, cfg: dict,
         if not dets:
             continue
 
-        wf = {"crsf_rpy": tuple(float(x) for x in rpys[i]), "dets": [(d[0], d[1], d[2]) for d in dets]}
-        pos_w, dyaw = _pnp_init_frame(wf, gate_pos, gate_nrm, gate_rad,
-                                      cam_pitch_rad, TAN_HFOV2, TAN_VFOV2, prev_pos=prev_pos)
-        r_m, p_m, y_m = wf["crsf_rpy"]
-        R_bw = _rpy_to_R(r_m, p_m, y_m + dyaw)
-        Y, n_vis = project_all_gates_to_labels(gates, pos_w, R_bw, cam_pitch_rad, mount_rad)
+        R_cw, t_c, cam_pos, anchor_px = _solve_6dof_camera_pnp(dets, gates, prev_pos=prev_pos)
+        if R_cw is None or anchor_px is None:
+            continue
+        Y, n_vis = project_all_gates_6dof(gates, R_cw, t_c)
         if n_vis == 0:
             continue
 
-        # Verify reprojection consistency against the anchor detection!
-        det_pts = np.asarray(dets[0][3], dtype=np.float64)
+        # Verify reprojection consistency against the ACTUAL PnP anchor quad (not arbitrary dets[0]!)
         best_px_err = 1e9
         for gi in range(min(6, len(gates))):
             if Y[gi, :, 2].sum() < 3.5:
                 continue
             p_proj = Y[gi, :, :2]
             for sh in range(4):
-                err = float(np.mean(np.linalg.norm(det_pts - np.roll(p_proj, -sh, axis=0), axis=1)))
+                err = float(np.mean(np.linalg.norm(anchor_px - np.roll(p_proj, -sh, axis=0), axis=1)))
                 best_px_err = min(best_px_err, err)
-                err_f = float(np.mean(np.linalg.norm(det_pts - np.roll(p_proj[::-1], -sh, axis=0), axis=1)))
+                err_f = float(np.mean(np.linalg.norm(anchor_px - np.roll(p_proj[::-1], -sh, axis=0), axis=1)))
                 best_px_err = min(best_px_err, err_f)
         if best_px_err > max_reproj_px:
             continue
@@ -188,7 +277,7 @@ def auto_label_frames(frames_160: np.ndarray, rpys: np.ndarray, cfg: dict,
             if key == ord("x"):
                 keep = False
         if keep:
-            prev_pos = pos_w
+            prev_pos = cam_pos
             X_out.append(im160)
             Y_out.append(Y)
 

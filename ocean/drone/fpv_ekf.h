@@ -123,6 +123,14 @@ typedef struct {
     Vec3 ekf_prev_pos;
     Vec3 true_prev_vel;
     Vec3 ahrs_up;
+
+    // Dynamic Moving Hoop tracker (purely vision-driven from unmatched quads; NEVER poisons drone EKF!)
+    int dyn_gate_idx;              // -1 = all gates static; >=0 = moving hoop index
+    Vec3 dyn_home;                 // nominal center of the moving hoop
+    Vec3 dyn_pos;                  // live estimated 3D position of moving hoop (m)
+    Vec3 dyn_vel;                  // live estimated 3D velocity of moving hoop (m/s)
+    Vec3 dyn_pos_hist[DRONE_HIST]; // fixed-lag history of dyn_pos for obs_lag compensation
+    int dyn_age;                   // ticks since last moving-hoop detection
 } FpvEkf;
 
 // Thread-local CRSF stress overrides (defaults: 25 Hz, 20 ms delay, no high-G bias).
@@ -243,6 +251,41 @@ static inline void ekf_reset_init(FpvEkf* e, Vec3 p0, Vec3 v0, Quat q0, float ya
         e->quat_hist[h] = e->quat;
         e->yawb_hist[h] = e->yaw_bias;
     }
+    e->dyn_gate_idx = -1;
+}
+
+static inline void ekf_init_dyn_gate(FpvEkf* e, int dyn_idx, Vec3 home_pos) {
+    e->dyn_gate_idx = dyn_idx;
+    e->dyn_home = home_pos;
+    e->dyn_pos = home_pos;
+    e->dyn_vel = (Vec3){0.0f, 0.0f, 0.0f};
+    e->dyn_age = 20;  // snap cleanly onto first visual lock!
+    for (int h = 0; h < DRONE_HIST; h++) e->dyn_pos_hist[h] = home_pos;
+}
+
+static inline void ekf_predict_dyn_gate(FpvEkf* e, float dt) {
+    if (e->dyn_gate_idx < 0) return;
+    e->dyn_age++;
+    e->dyn_pos.x += e->dyn_vel.x * dt;
+    e->dyn_pos.y += e->dyn_vel.y * dt;
+    e->dyn_pos.z += e->dyn_vel.z * dt;
+    // Gentle damping + home-tether clamp so unobserved moving hoop stays bounded near its zone
+    float v_dec = expf(-dt / 1.8f);
+    e->dyn_vel.x *= v_dec; e->dyn_vel.y *= v_dec; e->dyn_vel.z *= v_dec;
+    if (e->dyn_age > 20) {
+        float pull = 0.03f;
+        e->dyn_pos.x += pull * (e->dyn_home.x - e->dyn_pos.x);
+        e->dyn_pos.y += pull * (e->dyn_home.y - e->dyn_pos.y);
+        e->dyn_pos.z += pull * (e->dyn_home.z - e->dyn_pos.z);
+    }
+    Vec3 off = sub3(e->dyn_pos, e->dyn_home);
+    float on = norm3(off);
+    if (on > 1.35f) {
+        float s = 1.35f / on;
+        e->dyn_pos = add3(e->dyn_home, scalmul3(off, s));
+    }
+    e->dyn_pos.z = clampf(e->dyn_pos.z, 0.38f, 2.30f);
+    e->dyn_pos_hist[e->ring_head] = e->dyn_pos;
 }
 
 static inline void ekf_reset(FpvEkf* e, const State* true_state, unsigned int* rng) {
@@ -599,6 +642,7 @@ static inline void ekf_predict(FpvEkf* e, const DroneProfile* prof, float ctbr_m
     e->quat_hist[head] = e->quat;
     e->yawb_hist[head] = e->yaw_bias;
     for (int k = 0; k < 3; k++) e->mount_hist[head][k] = e->mount[k];
+    ekf_predict_dyn_gate(e, dt);
 
     // 5. Fuse delayed CRSF packet in sim mode
     e->crsf_age++;
@@ -637,6 +681,7 @@ static inline void ekf_predict_on_ground(FpvEkf* e, float floor_z) {
     e->quat_hist[head] = e->quat;
     e->yawb_hist[head] = e->yaw_bias;
     for (int k = 0; k < 3; k++) e->mount_hist[head][k] = e->mount[k];
+    ekf_predict_dyn_gate(e, ACTION_DT);
     e->crsf_age++;
 }
 
@@ -762,6 +807,132 @@ static inline void ekf_image_order(const float uv[8], int ord[4]) {
     }
 }
 
+// Pure read-only 4-iter analytic Gauss-Newton 3D position solver for a dynamic moving hoop.
+// Rejects underground floor reflections (pg.z < 0.35 m) and distant clutter (> 1.35 m from home).
+static inline int ekf_solve_dyn_gate_uv(const FpvEkf* e, const Target* dyn_nom,
+        float cam_pitch_nom_rad, int obs_latency_nom, const float uv8[8], const int val4[4],
+        Vec3* p_out, float* rms_out) {
+    if (e->dyn_gate_idx < 0) return 0;
+    int nv = val4[0] + val4[1] + val4[2] + val4[3];
+    if (nv < 3) return 0;
+    int ln = obs_latency_nom < 0 ? 0 : (obs_latency_nom >= DRONE_HIST ? DRONE_HIST - 1 : obs_latency_nom);
+    int hidx = (e->ring_head - ln + DRONE_HIST) % DRONE_HIST;
+    Vec3 p_old = e->pos_hist[hidx];
+    Quat q_old = e->quat_hist[hidx];
+    const float* m_old = e->mount_hist[hidx];
+    float cp = cosf(cam_pitch_nom_rad), sp = sinf(cam_pitch_nom_rad);
+
+    Target g0 = *dyn_nom;
+    g0.pos = (Vec3){0.0f, 0.0f, 0.0f};
+    Vec3 off4[4];
+    ekf_gate_corners(&g0, off4);
+
+    Vec3 p_init = e->dyn_pos_hist[hidx];
+    Vec3 best_p = p_init;
+    float best_rms = 1e9f;
+    for (int flip = 0; flip < 2; flip++) {
+        for (int sh = 0; sh < 4; sh++) {
+            Vec3 pg = p_init;
+            int valid_solve = 1;
+            for (int it = 0; it < 6; it++) {
+                float H[3][3] = {{0.05f, 0, 0}, {0, 0.05f, 0}, {0, 0, 0.05f}};
+                float b[3] = {0, 0, 0};
+                int cnt = 0;
+                for (int k = 0; k < 4; k++) {
+                    if (!val4[k]) continue;
+                    int ck = flip ? ((3 - k + sh) & 3) : ((k + sh) & 3);
+                    Vec3 cw = add3(pg, off4[ck]);
+                    float up, vp, h_rows[2][EKF_DIM];
+                    if (!ekf_cam_model_analytic(p_old, q_old, m_old, sp, cp, cw, &up, &vp, h_rows)) {
+                        valid_solve = 0; break;
+                    }
+                    float ru = uv8[2 * k] - up, rv = uv8[2 * k + 1] - vp;
+                    float J[2][3] = {
+                        {-h_rows[0][0], -h_rows[0][1], -h_rows[0][2]},
+                        {-h_rows[1][0], -h_rows[1][1], -h_rows[1][2]},
+                    };
+                    for (int r = 0; r < 3; r++) {
+                        b[r] += J[0][r] * ru + J[1][r] * rv;
+                        for (int c = 0; c < 3; c++) H[r][c] += J[0][r] * J[0][c] + J[1][r] * J[1][c];
+                    }
+                    cnt++;
+                }
+                if (!valid_solve || cnt < 3) { valid_solve = 0; break; }
+                float det = H[0][0]*(H[1][1]*H[2][2]-H[1][2]*H[2][1])
+                          - H[0][1]*(H[1][0]*H[2][2]-H[1][2]*H[2][0])
+                          + H[0][2]*(H[1][0]*H[2][1]-H[1][1]*H[2][0]);
+                if (fabsf(det) < 1e-8f) { valid_solve = 0; break; }
+                float id = 1.0f / det;
+                float dpx = (b[0]*(H[1][1]*H[2][2]-H[1][2]*H[2][1]) - H[0][1]*(b[1]*H[2][2]-H[1][2]*b[2]) + H[0][2]*(b[1]*H[2][1]-H[1][1]*b[2])) * id;
+                float dpy = (H[0][0]*(b[1]*H[2][2]-H[1][2]*b[2]) - b[0]*(H[1][0]*H[2][2]-H[1][2]*H[2][0]) + H[0][2]*(H[1][0]*b[2]-b[1]*H[2][0])) * id;
+                float dpz = (H[0][0]*(H[1][1]*b[2]-b[1]*H[2][1]) - H[0][1]*(H[1][0]*b[2]-b[1]*H[2][0]) + b[0]*(H[1][0]*H[2][1]-H[1][1]*H[2][0])) * id;
+                float step_n = sqrtf(dpx*dpx + dpy*dpy + dpz*dpz);
+                if (step_n > 0.6f) { float sc = 0.6f / step_n; dpx *= sc; dpy *= sc; dpz *= sc; }
+                pg.x += dpx; pg.y += dpy; pg.z += dpz;
+            }
+            if (!valid_solve) continue;
+            // Reject underground floor reflections (pg.z < 0.35m) and distant clutter (> 1.35m from home)!
+            if (pg.z < 0.35f || pg.z > 2.45f) continue;
+            if (norm3(sub3(pg, e->dyn_home)) > 1.35f) continue;
+            float err2 = 0.0f;
+            int cnt = 0;
+            for (int k = 0; k < 4; k++) {
+                if (!val4[k]) continue;
+                int ck = flip ? ((3 - k + sh) & 3) : ((k + sh) & 3);
+                float up, vp;
+                if (!ekf_cam_model_analytic(p_old, q_old, m_old, sp, cp, add3(pg, off4[ck]), &up, &vp, NULL)) { cnt = 0; break; }
+                float du = uv8[2 * k] - up, dv = uv8[2 * k + 1] - vp;
+                err2 += du * du + dv * dv;
+                cnt++;
+            }
+            if (cnt >= 3) {
+                float rms = sqrtf(err2 / (float)cnt);
+                if (rms < best_rms) { best_rms = rms; best_p = pg; }
+            }
+        }
+    }
+    if (best_rms > 0.085f) return 0; // tight gate rejects clutter & warped false quads!
+    *p_out = best_p;
+    *rms_out = best_rms;
+    return 1;
+}
+
+static inline void ekf_apply_dyn_gate_obs(FpvEkf* e, Vec3 best_p, int obs_latency_nom) {
+    int ln = obs_latency_nom < 0 ? 0 : (obs_latency_nom >= DRONE_HIST ? DRONE_HIST - 1 : obs_latency_nom);
+    if (e->dyn_age >= 15) {
+        // Fresh re-acquisition after being out of view: snap straight onto solved position & reset stale velocity!
+        e->dyn_pos = add3(e->dyn_pos, scalmul3(sub3(best_p, e->dyn_pos), 0.85f));
+        e->dyn_pos.z = clampf(e->dyn_pos.z, 0.38f, 2.30f);
+        e->dyn_vel = (Vec3){0.0f, 0.0f, 0.0f};
+        e->dyn_age = 0;
+        return;
+    }
+    float lag_s = (float)ln * ACTION_DT;
+    Vec3 meas_now = {
+        best_p.x + e->dyn_vel.x * lag_s,
+        best_p.y + e->dyn_vel.y * lag_s,
+        best_p.z + e->dyn_vel.z * lag_s,
+    };
+    Vec3 dp = sub3(meas_now, e->dyn_pos);
+    float dt_eff = fmaxf(0.025f, fminf(0.18f, (float)e->dyn_age * ACTION_DT));
+    float alpha = 0.50f, beta = 0.10f;
+    e->dyn_pos = add3(e->dyn_pos, scalmul3(dp, alpha));
+    e->dyn_pos.z = clampf(e->dyn_pos.z, 0.38f, 2.30f);
+    e->dyn_vel.x = clampf(e->dyn_vel.x + (beta / dt_eff) * dp.x, -1.8f, 1.8f);
+    e->dyn_vel.y = clampf(e->dyn_vel.y + (beta / dt_eff) * dp.y, -1.8f, 1.8f);
+    e->dyn_vel.z = clampf(e->dyn_vel.z + (beta / dt_eff) * dp.z, -1.4f, 1.4f);
+    e->dyn_age = 0;
+}
+
+static inline int ekf_update_dyn_gate_uv(FpvEkf* e, const Target* dyn_nom,
+        float cam_pitch_nom_rad, int obs_latency_nom, const float uv8[8], const int val4[4]) {
+    Vec3 best_p; float rms;
+    if (!ekf_solve_dyn_gate_uv(e, dyn_nom, cam_pitch_nom_rad, obs_latency_nom, uv8, val4, &best_p, &rms))
+        return 0;
+    ekf_apply_dyn_gate_obs(e, best_p, obs_latency_nom);
+    return 1;
+}
+
 // Fast labeled-corner update (used during clean PufferLib training).
 static inline void ekf_update_cam(FpvEkf* e, const Target* gates, int num_gates,
         float cam_pitch_nom_rad, int obs_latency_true, int obs_latency_nom) {
@@ -784,6 +955,17 @@ static inline void ekf_update_cam(FpvEkf* e, const Target* gates, int num_gates,
     for (int g = 0; g < cf->count; g++) {
         int gid = cf->gate_id[g];
         if (gid < 0 || gid >= num_gates) continue;
+        // Dynamic moving hoop: NEVER fuse into drone EKF; track its own 3D pos & vel instead!
+        if (gid == e->dyn_gate_idx) {
+            int val4[4] = {
+                fabsf(cf->uv[g][0]) <= 0.98f && fabsf(cf->uv[g][1]) <= 0.98f,
+                fabsf(cf->uv[g][2]) <= 0.98f && fabsf(cf->uv[g][3]) <= 0.98f,
+                fabsf(cf->uv[g][4]) <= 0.98f && fabsf(cf->uv[g][5]) <= 0.98f,
+                fabsf(cf->uv[g][6]) <= 0.98f && fabsf(cf->uv[g][7]) <= 0.98f,
+            };
+            ekf_update_dyn_gate_uv(e, &gates[gid], cam_pitch_nom_rad, obs_latency_nom, cf->uv[g], val4);
+            continue;
+        }
         Vec3 corners[4];
         ekf_gate_corners(&gates[gid], corners);
         for (int k = 0; k < 4; k++) {
@@ -997,6 +1179,11 @@ static inline void ekf_update_cam_ransac(FpvEkf* e, const Target* gates, int num
 
     EkfPredOutline po0[2 * EKF_MAX_GATES];
     ekf_predict_outlines(gates, ng, p_old, q_old, m_old, sp, cp, po0);
+    // Exclude moving hoop from static-gate drone localization so it NEVER poisons the drone's EKF!
+    if (e->dyn_gate_idx >= 0 && e->dyn_gate_idx < ng) {
+        po0[e->dyn_gate_idx].ok = 0;
+        po0[ng + e->dyn_gate_idx].ok = 0;
+    }
 
     float sgate[EKF_MAX_GATES];
     for (int g = 0; g < ng; g++) {
@@ -1021,6 +1208,32 @@ static inline void ekf_update_cam_ransac(FpvEkf* e, const Target* gates, int num
 
     int null_ng = 0, all_explained = 1;
     int null_sup = ekf_consensus(cf, usable, nvq, ng, po0, inv_in, in_gate_h[0], in_shift_h[0], &null_ng);
+    // Pre-RANSAC dynamic hoop match whenever drone EKF is NOT truly lost-and-drifted
+    // (!lost || pos_std < 0.30m -> trace < 0.09): prevents a moving background hoop from EVER
+    // poisoning static RANSAC during normal turns, while still letting a truly lost+drifted
+    // drone re-lock onto static gates!
+    int is_dyn_q[EKF_MAX_QUADS] = {0};
+    if (e->dyn_gate_idx >= 0 && e->dyn_gate_idx < ng && (!lost || (e->P[0][0] + e->P[1][1] + e->P[2][2]) < 0.09f)) {
+        int best_dq = -1;
+        float best_drms = 0.075f;
+        Vec3 best_dp = e->dyn_pos;
+        Vec3 dyn_ref = e->dyn_pos_hist[hidx];
+        for (int q = 0; q < nq; q++) {
+            if (!usable[q] || nvq[q] < 3 || in_gate_h[0][q] >= 0) continue;
+            Vec3 dp_c; float drms_c;
+            if (ekf_solve_dyn_gate_uv(e, &gates[e->dyn_gate_idx], cam_pitch_nom_rad, obs_latency_nom,
+                    cf->quad[q], cf->qvalid[q], &dp_c, &drms_c)) {
+                if (norm3(sub3(dp_c, dyn_ref)) < 0.65f && drms_c < best_drms) {
+                    best_drms = drms_c; best_dp = dp_c; best_dq = q;
+                }
+            }
+        }
+        if (best_dq >= 0) {
+            ekf_apply_dyn_gate_obs(e, best_dp, obs_latency_nom);
+            is_dyn_q[best_dq] = 1;
+            usable[best_dq] = 0;
+        }
+    }
     for (int q = 0; q < nq; q++) if (usable[q] && in_gate_h[0][q] == -1) all_explained = 0;
 
     for (int q = 0; q < nq && !all_explained; q++) {
@@ -1074,6 +1287,10 @@ static inline void ekf_update_cam_ransac(FpvEkf* e, const Target* gates, int num
         Quat q_h = ekf_quat_norm(quat_mul(q_old, ekf_quat_exp(0.0f, 0.0f, hdx[h][8])));
         EkfPredOutline po[2 * EKF_MAX_GATES];
         ekf_predict_outlines(gates, ng, p_h, q_h, m_old, sp, cp, po);
+        if (e->dyn_gate_idx >= 0 && e->dyn_gate_idx < ng) {
+            po[e->dyn_gate_idx].ok = 0;
+            po[ng + e->dyn_gate_idx].ok = 0;
+        }
         hsup[h] = ekf_consensus(cf, usable, nvq, ng, po, inv_in, in_gate_h[h], in_shift_h[h], &hng[h]);
         if (in_gate_h[h][hq[h]] != hgate[h]) { hsup[h] = -1; continue; }
         float mag = sqrtf(hdx[h][0] * hdx[h][0] + hdx[h][1] * hdx[h][1] + hdx[h][2] * hdx[h][2]);
@@ -1119,6 +1336,26 @@ static inline void ekf_update_cam_ransac(FpvEkf* e, const Target* gates, int num
             ekf_inject_dx(e, dx_tot, q_old);
             e->blind_steps = 0;
             e->lockout_frames = 0;
+        }
+    }
+    // Post-RANSAC: pick the LOWEST-RMS unmatched quad for the moving hoop (never greedy first-match!)
+    if (e->dyn_gate_idx >= 0 && e->dyn_gate_idx < ng) {
+        int already = 0;
+        for (int q = 0; q < nq; q++) if (is_dyn_q[q]) already = 1;
+        if (!already) {
+            int best_dq = -1;
+            float best_drms = 0.085f;
+            Vec3 best_dp = e->dyn_pos;
+            for (int q = 0; q < nq; q++) {
+                if (!usable[q] || nvq[q] < 3) continue;
+                if (accept && in_gate_h[best][q] >= 0) continue;
+                Vec3 dp_c; float drms_c;
+                if (ekf_solve_dyn_gate_uv(e, &gates[e->dyn_gate_idx], cam_pitch_nom_rad, obs_latency_nom,
+                        cf->quad[q], cf->qvalid[q], &dp_c, &drms_c)) {
+                    if (drms_c < best_drms) { best_drms = drms_c; best_dp = dp_c; best_dq = q; }
+                }
+            }
+            if (best_dq >= 0) ekf_apply_dyn_gate_obs(e, best_dp, obs_latency_nom);
         }
     }
     if (st) {

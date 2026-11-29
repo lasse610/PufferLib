@@ -607,7 +607,8 @@ def run_bf_episode(seed, policy, ekf_lib, bf_bin, twr_cap=2.6, duration_s=10.0,
                 a0 = (t_ratio - 1.0) / cap_span if t_ratio >= 1.0 else (t_ratio - 1.0)
                 act = np.array([a0, 0.0, 0.0, 0.0], dtype=np.float32)
             else:
-                p_obs = np.concatenate([obs, prox6]) if policy.obs_size == 29 else obs
+                from fpv_sitl.run_sitl import build_policy_obs
+                p_obs = build_policy_obs(ekf_lib, ekf, obs, policy.obs_size)
                 act = np.clip(policy.step(p_obs)[0], -1.0, 1.0).astype(np.float32)
 
             # Send RC sticks to REAL Betaflight SITL through REAL ground/crsf.py 0x16 binary frame!

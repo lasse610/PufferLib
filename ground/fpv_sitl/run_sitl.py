@@ -72,6 +72,10 @@ def _load_ekf_lib():
     so.ekf_api_get_prox6.argtypes = [p, fp]
     so.ekf_api_get_slot_narrow.argtypes = [p]
     so.ekf_api_get_slot_narrow.restype = f
+    so.ekf_api_set_dyn_gate.argtypes = [p, i]
+    so.ekf_api_set_obs_lag.argtypes = [p, i]
+    so.ekf_api_get_dyn_pos.argtypes = [p, fp]
+    so.ekf_api_get_dyn_vel_body.argtypes = [p, fp]
     so.ekf_api_reset.argtypes = [p, fp, fp, fp, i]
     so.ekf_api_push_crsf.argtypes = [p, f, f, f]
     so.ekf_api_pos_std.argtypes = [p]
@@ -81,6 +85,22 @@ def _load_ekf_lib():
     so.ekf_api_get_obs.argtypes = [p, fp]
     so.ekf_api_step.argtypes = [p, fp, i, i, fp, ip, ip, fp, fp, ip]
     return so
+
+
+def build_policy_obs(ekf_lib, ekf, obs23: np.ndarray, obs_size: int) -> np.ndarray:
+    """Assemble exact 23 / 29 / 30 / 33-D policy observation from libfpv_ekf.so."""
+    if obs_size <= 23:
+        return obs23
+    prox6 = np.zeros(6, dtype=np.float32)
+    ekf_lib.ekf_api_get_prox6(ekf, prox6.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+    if obs_size == 29:
+        return np.concatenate([obs23, prox6])
+    sn = np.array([float(ekf_lib.ekf_api_get_slot_narrow(ekf))], dtype=np.float32)
+    if obs_size == 30:
+        return np.concatenate([obs23, prox6, sn])
+    gvb = np.zeros(3, dtype=np.float32)
+    ekf_lib.ekf_api_get_dyn_vel_body(ekf, gvb.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+    return np.concatenate([obs23, prox6, sn, gvb])
 
 
 def _quat_to_rpy(q):
@@ -331,7 +351,7 @@ def run_episode(seed, policy, ekf_lib, duration_s=15.0, crsf_hz=25.0,
                 3.0 * dyaw / 10.0,
             ], -1.0, 1.0).astype(np.float32)
         else:
-            act_raw, _ = policy.step(obs)
+            act_raw, _ = policy.step(build_policy_obs(ekf_lib, ekf, obs, policy.obs_size))
             act = np.clip(act_raw, -1.0, 1.0).astype(np.float32)
         cmd_sent = act.copy()
         elrs_queue.append((t_s + act_delay_ms * 1e-3, act.copy()))

@@ -305,7 +305,10 @@ class MuJoCoWhoopWorld:
         R = R.reshape(3, 3)  # body -> world
 
         # 1. Betaflight CTBR PID with iterm_relax + airmode desaturation + non-linear throttle curve
-        t_nom_hover = 0.030 * 9.81
+        nom_mass = float(getattr(self, "nom_mass", 0.030))
+        nom_k_thrust = float(getattr(self, "nom_k_thrust", 1.38e-10))
+        nom_arm = float(getattr(self, "nom_arm", 0.0375))
+        t_nom_hover = nom_mass * 9.81
         t_req_ratio = 1.0 + cmd_ctbr[0] * (twr_cap - 1.0) if cmd_ctbr[0] >= 0.0 else (1.0 + cmd_ctbr[0])
         if t_req_ratio > 0.01:
             t_req_ratio = t_req_ratio ** (self.gamma_true / 2.0)
@@ -324,10 +327,10 @@ class MuJoCoWhoopWorld:
         self.prev_w = omega.copy()
 
         # Nominal Betaflight mixer (uses nominal inertia, like real firmware!)
-        nom_I = np.array([1.5e-5, 1.5e-5, 2.6e-5])
+        nom_I = getattr(self, "nom_I", np.array([1.5e-5, 1.5e-5, 2.6e-5]))
         al = self.kp_rate * err + self.ki_rate * self.iterm - self.kd_rate * dw
         tau_des = nom_I * al - np.cross(omega, nom_I * omega)
-        af_nom = 0.0375 * 0.70710678
+        af_nom = nom_arm * 0.70710678
         ra, rb, rc = tau_des[0] / af_nom, tau_des[1] / af_nom, tau_des[2] / 0.006
         T_des = 0.25 * np.array([
             thrust_req - ra - rb - rc,
@@ -335,8 +338,8 @@ class MuJoCoWhoopWorld:
             thrust_req + ra + rb - rc,
             thrust_req + ra - rb + rc,
         ])
-        t_mmax = 1.38e-10 * self.max_rpm ** 2
-        t_mmin = 1.38e-10 * (0.05 * self.max_rpm) ** 2
+        t_mmax = nom_k_thrust * self.max_rpm ** 2
+        t_mmin = nom_k_thrust * (0.05 * self.max_rpm) ** 2
         span = T_des.max() - T_des.min()
         if span > (t_mmax - t_mmin):
             mean = T_des.mean()
@@ -347,7 +350,7 @@ class MuJoCoWhoopWorld:
         if T_des.min() + shift < t_mmin:
             shift = t_mmin - T_des.min()
         T_des = np.clip(T_des + shift, t_mmin, t_mmax)
-        rpm_tgt = np.sqrt(T_des / 1.38e-10)
+        rpm_tgt = np.sqrt(T_des / nom_k_thrust)
 
         # 2. Asymmetric ESC motor dynamics (faster spin-up than spin-down!)
         tau_m = np.where(rpm_tgt >= self.rpms, self.tau_up, self.tau_down)
