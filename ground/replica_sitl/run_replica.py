@@ -359,9 +359,10 @@ class ReplicaApartmentWorld(MuJoCoWhoopWorld):
 
 
 def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, takeoff_s=1.5,
-                        track="oval", under_table=False, land_after_gates=0, all_white=False, ugly_gates=False,
-                        monochrome=False, brutal_analog=True, crsf_drop_prob=0.0, detector_kind="geo",
-                        onnx_path=None, cnn_thresh=0.25, erase_color=False, save_snap=False, record_mp4=""):
+                        track="oval", under_table=False, land_after_gates=0, hand_toss=False, all_white=False,
+                        ugly_gates=False, monochrome=False, brutal_analog=True, crsf_drop_prob=0.0,
+                        detector_kind="geo", onnx_path=None, cnn_thresh=0.25, erase_color=False,
+                        save_snap=False, record_mp4=""):
     rng = np.random.default_rng(seed)
     gates_true, gates_map = build_replica_living_room_track(rng, track=track)
     extra_table_box = None
@@ -398,11 +399,28 @@ def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, tak
     p0[0] = np.clip(p0[0], -3.1, 2.9)
     p0[1] = np.clip(p0[1], 1.35, 4.2)
     hover_target = np.array([p0[0], p0[1], max(gates_map[g0]["pos"][2], 0.45)], dtype=np.float64)
-    p0 = np.array([p0[0], p0[1], 0.12], dtype=np.float64)
-    to_g = gates_true[g0]["pos"] - p0
+    to_g = gates_true[g0]["pos"] - np.array([p0[0], p0[1], 0.12])
     yaw0 = float(np.arctan2(to_g[1], to_g[0]) + rng.uniform(-0.10, 0.10))
-    q0 = _rpy_to_quat(0.0, 0.0, yaw0)
-    world.set_state(p0, np.zeros(3), q0, np.zeros(3))
+    if hand_toss:
+        # MID-AIR UPSIDE-DOWN SPINNING HAND-TOSS LAUNCH!
+        p0 = np.array([p0[0], p0[1], 1.65], dtype=np.float64)
+        roll_t = float(rng.choice([-1.0, 1.0]) * rng.uniform(2.55, np.pi))  # 146..180 deg inverted!
+        pitch_t = float(rng.uniform(-0.65, 0.65))
+        yaw_t = float(yaw0 + rng.uniform(-1.2, 1.2))
+        q0 = _rpy_to_quat(roll_t, pitch_t, yaw_t)
+        v0 = np.array([rng.uniform(-1.5, 1.5), rng.uniform(-1.5, 1.5), rng.uniform(0.4, 1.4)], dtype=np.float64)
+        w0 = np.array([rng.uniform(-9.0, 9.0), rng.uniform(-7.0, 7.0), rng.uniform(-5.0, 5.0)], dtype=np.float64)
+        world.set_state(p0, v0, q0, w0)
+        init_p = np.ascontiguousarray(p0 + rng.normal(0.0, 0.12, 3), dtype=np.float32)
+        init_v = np.ascontiguousarray(v0 + rng.normal(0.0, 0.35, 3), dtype=np.float32)
+        init_rpy = np.ascontiguousarray([roll_t + rng.normal(0, 0.05), pitch_t + rng.normal(0, 0.05), yaw_t + rng.normal(0, 0.08)], dtype=np.float32)
+    else:
+        p0 = np.array([p0[0], p0[1], 0.12], dtype=np.float64)
+        q0 = _rpy_to_quat(0.0, 0.0, yaw0)
+        world.set_state(p0, np.zeros(3), q0, np.zeros(3))
+        init_p = np.ascontiguousarray(p0 + rng.normal(0.0, 0.04, 3), dtype=np.float32)
+        init_v = np.zeros(3, dtype=np.float32)
+        init_rpy = np.ascontiguousarray([0.0, 0.0, yaw0 + rng.normal(0.0, 0.05)], dtype=np.float32)
 
     ekf = ekf_lib.ekf_api_new(1, 1, twr_cap, 10.0, 20.0, 4, 1, 2, 0.015, 2)
     ng = len(gates_map)
@@ -423,9 +441,6 @@ def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, tak
     furn_flat = np.ascontiguousarray(furn_map.ravel(), dtype=np.float32)
     ekf_lib.ekf_api_set_obstacles(ekf, len(furn_map), furn_flat.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
     ekf_lib.ekf_api_set_room(ekf, -3.65, 3.45, 0.85, 4.85, 0.0, 2.78)
-    init_p = np.ascontiguousarray(p0 + rng.normal(0.0, 0.04, 3), dtype=np.float32)
-    init_v = np.zeros(3, dtype=np.float32)
-    init_rpy = np.ascontiguousarray([0.0, 0.0, yaw0 + rng.normal(0.0, 0.05)], dtype=np.float32)
     ekf_lib.ekf_api_reset(
         ekf,
         init_p.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
@@ -466,8 +481,8 @@ def run_replica_episode(seed, policy, ekf_lib, twr_cap=2.3, duration_s=12.0, tak
     ekf_errs, speeds, det_ms_list = [], [], []
     snaps_fpv, snaps_spec = [], []
     snap_targets = [50, 170, 310]
-    in_race = False
-    phase = "TAKEOFF"  # TAKEOFF -> ACRO_RACE -> BRAKE_RETURN -> LANDING -> LANDED
+    in_race = bool(hand_toss)
+    phase = "ACRO_RACE" if hand_toss else "TAKEOFF"  # TAKEOFF -> ACRO_RACE -> BRAKE_RETURN -> LANDING -> LANDED
     race_start_tick = 0
     lock_streak = 0
     hover_settle = 0
@@ -746,6 +761,7 @@ def main():
     ap.add_argument("--track", choices=["oval", "floor_oval", "figure8", "hairpin", "all_floor_5g"], default="oval")
     ap.add_argument("--under-table", action="store_true", help="Place a solid wooden dining table directly over the lowest floor-standing gate!")
     ap.add_argument("--land-after-gates", type=int, default=0, help="Autonomously brake, return to pad, and land cleanly after N gates")
+    ap.add_argument("--hand-toss", action="store_true", help="Launch upside-down & tumbling in mid-air (146-180 deg inverted!)")
     ap.add_argument("--all-white", action="store_true")
     ap.add_argument("--ugly-gates", action="store_true", help="DIY matte grey PVC tubes + discrete dotted LED beads + dark tape elbows + sag")
     ap.add_argument("--monochrome", action="store_true")
@@ -767,7 +783,7 @@ def main():
         r = run_replica_episode(
             args.seed0 + k, policy, ekf_lib, twr_cap=args.twr_cap, duration_s=args.duration,
             track=args.track, under_table=args.under_table, land_after_gates=args.land_after_gates,
-            all_white=args.all_white, ugly_gates=args.ugly_gates,
+            hand_toss=args.hand_toss, all_white=args.all_white, ugly_gates=args.ugly_gates,
             monochrome=args.monochrome, brutal_analog=args.brutal_analog, crsf_drop_prob=args.crsf_drop,
             detector_kind=args.detector, onnx_path=args.onnx, cnn_thresh=args.cnn_thresh,
             erase_color=args.erase_color,

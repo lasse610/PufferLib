@@ -18,6 +18,7 @@ typedef struct {
     float vel_cap;          // >0 = smooth quadratic penalty above this speed (m/s)
     int track_diverse;      // 0 = ovals only, 1 = ovals + figure-8 + L-hairpins + chicanes + floor-standing W-slalom
     int obstacles;          // 0 = open room, 1 = random static 3D sofas, pillars, and overhanging tabletops!
+    float toss_prob;        // probability of mid-air upside-down tumbling hand-toss spawn!
     float alpha_dist;
     float crash_penalty;
     int horizon;
@@ -457,18 +458,55 @@ static void fpv_race_reset(DroneEnv* env, Drone* agent, int idx) {
 
     Vec3 to_gate = sub3(gate->pos, p);
     float yaw = atan2f(to_gate.y, to_gate.x) + rndf(-0.30f, 0.30f, rng);
-    agent->state.pos = p;
-    agent->state.quat = fpv_spawn_quat(yaw, rng);
-    agent->state.vel = (Vec3){
-        0.2f * rndn(rng),
-        0.2f * rndn(rng),
-        0.15f * rndn(rng),
-    };
-    agent->state.omega = (Vec3){
-        0.3f * rndn(rng),
-        0.3f * rndn(rng),
-        0.3f * rndn(rng),
-    };
+    if (c->toss_prob > 0.0f && rndf(0.0f, 1.0f, rng) < c->toss_prob) {
+        // Mid-air upside-down / spinning hand-toss launch!
+        // Ensure >= 1.25 m height and clear of walls, gates, and obstacles so recovery is physically fair.
+        for (int tries = 0; tries < 12; tries++) {
+            Vec3 tp = {
+                rndf(-0.5f * c->room_x + 0.70f, 0.5f * c->room_x - 0.70f, rng),
+                rndf(-0.5f * c->room_y + 0.70f, 0.5f * c->room_y - 0.70f, rng),
+                rndf(1.25f, fmaxf(1.35f, c->room_z - 0.50f), rng),
+            };
+            int ok_t = 1;
+            for (int k = 0; k < c->num_gates && ok_t; k++)
+                if (norm3(sub3(tp, s->gates[k].pos)) < 0.65f) ok_t = 0;
+            for (int k = 0; k < s->n_obstacles && ok_t; k++)
+                if (fpv_box_dist(tp, &s->obstacles[k]) < 0.45f) ok_t = 0;
+            if (ok_t) { p = tp; break; }
+        }
+        // Full SO(3) tumble attitude (half of tosses start completely inverted!)
+        float rx = rndf(-(float)M_PI, (float)M_PI, rng);
+        float ry = rndf(-0.48f * (float)M_PI, 0.48f * (float)M_PI, rng);
+        float rz = rndf(-(float)M_PI, (float)M_PI, rng);
+        Quat qz = {cosf(0.5f * rz), 0.0f, 0.0f, sinf(0.5f * rz)};
+        Quat qy = {cosf(0.5f * ry), 0.0f, sinf(0.5f * ry), 0.0f};
+        Quat qx = {cosf(0.5f * rx), sinf(0.5f * rx), 0.0f, 0.0f};
+        agent->state.pos = p;
+        agent->state.quat = quat_mul(qz, quat_mul(qy, qx));
+        agent->state.vel = (Vec3){
+            rndf(-2.2f, 2.2f, rng),
+            rndf(-2.2f, 2.2f, rng),
+            rndf(-1.0f, 1.5f, rng),
+        };
+        agent->state.omega = (Vec3){
+            rndf(-10.0f, 10.0f, rng),
+            rndf(-10.0f, 10.0f, rng),
+            rndf(-8.0f, 8.0f, rng),
+        };
+    } else {
+        agent->state.pos = p;
+        agent->state.quat = fpv_spawn_quat(yaw, rng);
+        agent->state.vel = (Vec3){
+            0.2f * rndn(rng),
+            0.2f * rndn(rng),
+            0.15f * rndn(rng),
+        };
+        agent->state.omega = (Vec3){
+            0.3f * rndn(rng),
+            0.3f * rndn(rng),
+            0.3f * rndn(rng),
+        };
+    }
 
     s->gate_idx[idx] = g;
     s->gates_passed[idx] = 0;

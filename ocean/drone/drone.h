@@ -185,6 +185,7 @@ struct Env {
     float fpv_vel_cap;
     int fpv_track_diverse;
     int fpv_obstacles;
+    float fpv_toss_prob;
     int fpv_num_gates;
     float fpv_gate_reward;
     int fpv_horizon;
@@ -1187,6 +1188,7 @@ static void drone_fill_task_config(DroneEnv* env) {
         cfg->vel_cap = env->fpv_vel_cap;
         cfg->track_diverse = env->fpv_track_diverse;
         cfg->obstacles = env->fpv_obstacles;
+        cfg->toss_prob = env->fpv_toss_prob;
         cfg->num_gates = env->fpv_num_gates;
         cfg->gate_reward = env->fpv_gate_reward;
         cfg->alpha_dist = env->race_alpha_dist;
@@ -1352,6 +1354,7 @@ void puf_init(Env* env, Dict* kwargs) {
     env->fpv_vel_cap = drone_kw(kwargs, "fpv_vel_cap", 0.0f);
     env->fpv_track_diverse = (int)drone_kw(kwargs, "fpv_track_diverse", 0.0f);
     env->fpv_obstacles = (int)drone_kw(kwargs, "fpv_obstacles", 0.0f);
+    env->fpv_toss_prob = drone_kw(kwargs, "fpv_toss_prob", 0.0f);
     env->fpv_num_gates = (int)drone_kw(kwargs, "fpv_num_gates", 6.0f);
     env->fpv_gate_reward = drone_kw(kwargs, "fpv_gate_reward", 4.0f);
     env->fpv_horizon = (int)drone_kw(kwargs, "fpv_horizon", 1500.0f);
